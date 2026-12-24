@@ -5,6 +5,7 @@ import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type { GoogleAiUltraSession } from '../auth/store.js'
 import { proxiedFetch } from '../http.js'
 import { GoogleInteractionsStream, googleInteractionsRequest } from '../translate/google-ai-ultra.js'
+import { projectToolHistory } from '../translate/history.js'
 import { resolveImages } from '../translate/resolved.js'
 import { parseSse } from '../translate/sse.js'
 import type { AccountAwareAdapter, AccountTokenManager } from './accounts.js'
@@ -112,8 +113,10 @@ export class GoogleAiUltraAdapter extends LlmAdapter implements AccountAwareAdap
     let rpmRetries = 0
     let transientRetries = 0
     try {
-      const messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal)
-      const body = JSON.stringify(googleInteractionsRequest(options, messages, info.defaultMaxTokens))
+      const messages = await resolveImages(
+        options.messages, this.options.resolveAttachments?.(), signal, undefined, undefined, info.inputModalities?.includes('image') === false,
+      )
+      const body = JSON.stringify(googleInteractionsRequest(options, projectToolHistory(messages), info.defaultMaxTokens))
       session = await withAbortSignal(() => tokens.session(key), signal)
       for (;;) {
         const cooldown = this.cooldowns.active(key)

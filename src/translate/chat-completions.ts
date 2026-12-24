@@ -15,6 +15,7 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { parseSse } from './sse.js'
+import { describeCall, sameModel, toolMessageCallId, type ReplayTarget } from './history.js'
 import { withToolResultImages } from './resolved.js'
 import type { ResolvedToolResultBlock, TranslatableMessage } from './resolved.js'
 
@@ -26,18 +27,20 @@ function toolResultText(block: ResolvedToolResultBlock): string {
 /**
  * Convert harness messages into chat completions `messages`. System-role
  * messages become one leading `system` message; an explicit `system` argument
- * wins over them when both exist. Reasoning blocks are not replayed (matching
- * the Responses translator). Images must arrive pre-resolved; an unresolved
+ * wins over them when both exist. Reasoning is omitted unless a subscription
+ * explicitly requests its own turns. Images must arrive pre-resolved; an unresolved
  * ImageBlock is skipped because its bytes are unreachable here. A user message
  * carrying only text collapses to a plain string body (some endpoints still
  * reject content-part arrays); tool results become separate `tool` messages.
  * @param messages - ordered conversation messages with resolved images.
  * @param system - explicit system prompt, which takes precedence.
+ * @param replayTarget - exact route allowed to receive its own reasoning_content.
  * @returns the wire `messages` array.
  */
 export function toChatMessages(
   messages: readonly TranslatableMessage[],
   system?: string,
+  replayTarget?: ReplayTarget,
 ): Record<string, unknown>[] {
   const out: Record<string, unknown>[] = []
   const systemTexts: string[] = []
@@ -49,9 +52,7 @@ export function toChatMessages(
       continue
     }
     if (message.role === 'tool') {
-      const callId = message.toolCallId ?? message.tool_call_id
-        ?? (message.source?.kind === 'tool' ? String(message.source.callId) : undefined)
-      if (callId === undefined) throw new LlmError('tool result has no call id', 'INVALID_REQUEST')
+      const callId = toolMessageCallId(message)
       out.push({ role: 'tool', tool_call_id: callId, content: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
       continue
     }
@@ -78,9 +79,12 @@ export function toChatMessages(
       for (const block of message.content) {
         switch (block.type) {
           case 'text':
-            if (parts.length > 0) parts.push({ type: 'text', text: block.text })
-            else texts.push(block.text)
+          case 'tool-call': {
+            const text = block.type === 'text' ? block.text : describeCall(block)
+            if (parts.length > 0) parts.push({ type: 'text', text })
+            else texts.push(text)
             break
+          }
           case 'image':
             if ('dataBase64' in block) {
               parts.push({
@@ -124,10 +128,15 @@ export function toChatMessages(
           break
       }
     }
-    if (texts.length === 0 && toolCalls.length === 0) continue
+    const content = texts.join('\n')
+    if (!content.trim() && toolCalls.length === 0) continue
+    const reasoning = replayTarget && sameModel(message, replayTarget)
+      ? message.content.filter(block => block.type === 'reasoning').map(block => block.text).join('')
+      : undefined
     out.push({
       role: 'assistant',
-      content: texts.join('\n'),
+      content,
+      ...reasoning ? { reasoning_content: reasoning } : {},
       ...toolCalls.length > 0 ? { tool_calls: toolCalls } : {},
     })
   }

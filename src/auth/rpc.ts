@@ -13,6 +13,7 @@ import type { RpcResult } from '../compat.js'
 import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { PROVIDER_IDS, type ProviderId } from './store.js'
+import type { CodexMetricsSnapshot } from '../providers/codex-metrics.js'
 import type { ProviderUsage } from '../providers/common.js'
 import type { ResetConsumeOutcome } from '../providers/reset-redemption.js'
 import type { GoogleAiUltraCredentials } from '../providers/google-ai-ultra-oauth.js'
@@ -58,6 +59,7 @@ export const SUBSCRIPTIONS_AUTH_ENDPOINTS = [
   'proxyGet', 'proxySet', 'proxyTest',
   'modelDefaults', 'setModelDefault',
   'usageDashboard', 'accountUsage', 'clearUsageHistory',
+  'codexMetrics',
 ] as const
 
 /**
@@ -682,8 +684,12 @@ async function dispatch(
   providerSettings?: ProviderSettingsController,
   usageHistory?: UsageHistoryController,
   poolCooldown?: PoolCooldownController,
+  codexMetrics?: () => CodexMetricsSnapshot,
 ): Promise<RpcResult<unknown>> {
   switch (endpoint) {
+    case 'codexMetrics':
+      if (!codexMetrics) throw new UsageUnavailable('Codex metrics are unavailable')
+      return ok(codexMetrics())
     case 'usageDashboard': {
       const input = readUsageDashboard(payload)
       if (usageHistory === undefined) throw new UsageUnavailable('usage history is unavailable')
@@ -836,6 +842,7 @@ async function dispatch(
  * @param modelDefaults - optional per-model default-effort state backing `modelDefaults`/`setModelDefault`.
  * @param usageHistory - optional usage reader backing `accountUsage`/`clearUsageHistory`.
  * @param poolCooldown - optional pool-cooldown switch backing `setPoolCooldown`.
+ * @param codexMetrics - optional read-only, in-memory Codex counters across accounts.
  */
 export function registerAuthRpc(
   ctx: Context,
@@ -846,6 +853,7 @@ export function registerAuthRpc(
   providerSettings: ProviderSettingsController | undefined = undefined,
   usageHistory: UsageHistoryController | undefined = undefined,
   poolCooldown: PoolCooldownController | undefined = undefined,
+  codexMetrics?: () => CodexMetricsSnapshot,
 ): void {
   // `connection` is not in this plugin's inject list (headless compositions
   // lack it), so its startup order is unconstrained: defer registration until
@@ -863,7 +871,7 @@ export function registerAuthRpc(
     const connection = ctx.get('connection') as HostConnectionHandle
     const handler: SubscriptionsRpcHandler = async (endpoint, payload, signal) => {
       try {
-        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings, usageHistory, poolCooldown)
+        return await dispatch(controller, speed, proxy, modelDefaults, endpoint, payload, signal, providerSettings, usageHistory, poolCooldown, codexMetrics)
       } catch (error) {
         return failure(error)
       }

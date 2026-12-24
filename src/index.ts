@@ -144,6 +144,7 @@ import {
   isCodexPermanentRefreshError,
   refreshCodex,
 } from './providers/codex.js'
+import { CodexMetrics } from './providers/codex-metrics.js'
 import {
   ClaudeAdapter,
   claudeFlow,
@@ -211,6 +212,12 @@ export { withTimeout } from './providers/common.js'
 export interface Config {
   /** Codex /models client_version override; does not change account entitlements. */
   codexClientVersion?: string
+  /** Opt into Zstd for large Codex Responses POSTs. SSE responses stay unchanged. */
+  codexRequestZstd?: boolean
+  /** The two opt-in transports use WebSockets only for session-bound Codex calls. */
+  codexTransport?: 'sse' | 'websocket' | 'websocket-cached'
+  /** Precompact the selected history before generating a portable checkpoint. */
+  codexNativeCompact?: boolean
   /** Provider routes to register; defaults to every supported provider. */
   providers?: ProviderId[]
   /** Maximum provider idle time while one stream read is outstanding (default five minutes). */
@@ -298,6 +305,9 @@ export const Config: z<Config> = z.object({
     'codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen',
   ]),
   codexClientVersion: z.string(),
+  codexRequestZstd: z.boolean().default(false),
+  codexTransport: z.union(['sse', 'websocket', 'websocket-cached']).default('sse'),
+  codexNativeCompact: z.boolean().default(false),
   streamIdleTimeoutMs: z.number().min(1).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
   claudePromptCacheTtl: z.union(['5m', '1h']).default(DEFAULT_PROMPT_CACHE_TTL),
   claudeDeferTools: z.array(z.string()).default([]),
@@ -1163,6 +1173,7 @@ export function apply(ctx: Context, config: Config): void {
   const poolCooldownStore = new PoolCooldown()
   const poolCooldownEnabled = (): boolean => poolCooldownStore.get() ?? (config.pool?.cooldown !== false)
   const codexVersion = new CodexClientVersionCache()
+  const codexMetrics = new CodexMetrics()
   const claudeVersion = new ClaudeCliVersionCache()
   const providers = [...new Set(config.providers ?? [...PROVIDER_IDS])]
   const streamIdleTimeoutMs = config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
@@ -1238,12 +1249,13 @@ export function apply(ctx: Context, config: Config): void {
     poolAdapter?.invalidate()
     for (const [route, handle] of handles) handle.replace([route])
   }
-  const authChanged = (provider: ProviderId, account?: string): void => {
+  const authChanged = (provider: ProviderId, account?: string, cause?: 'expired'): void => {
     if (provider === 'codex' || provider === 'grok') imagePool.clear(provider, account)
     // Login, logout, and credential death all pass through here; a copilot
     // auth transition also drops the adapter's captured reasoning replay
     // state (isolation is already account-scoped — this is memory hygiene).
     if (provider === 'copilot') copilotAdapter?.clearReplayState()
+    if (provider === 'codex') codexAdapter?.clearConnections(account, cause)
     adapters.get(provider)?.clearAccountCatalog(account)
     poolHealth?.clear(provider, account)
     poolUsage?.invalidate(provider, account)
@@ -1359,7 +1371,7 @@ export function apply(ctx: Context, config: Config): void {
             refresh: refreshCodex,
             isPermanent: isCodexPermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('codex', account) },
+          onAccountRemoved: account => { authChanged('codex', account, 'expired') },
         })
         codexTokens = tokens
         accountTokens.set('codex', tokens as AccountTokenManager<StoredSession>)
@@ -1378,6 +1390,10 @@ export function apply(ctx: Context, config: Config): void {
         let adapter!: CodexAdapter
         adapter = new CodexAdapter({
           ...config.codexClientVersion === undefined ? {} : { clientVersion: config.codexClientVersion },
+          requestZstd: config.codexRequestZstd === true,
+          transport: config.codexTransport ?? 'sse',
+          nativeCompact: config.codexNativeCompact === true,
+          metrics: codexMetrics,
           resolveClientVersion: () => codexVersion.resolve(),
           models: catalog.codex,
           streamIdleTimeoutMs,
@@ -1402,6 +1418,7 @@ export function apply(ctx: Context, config: Config): void {
             && adapter.supportsFastTier(model),
         })
         codexAdapter = adapter
+        ctx.effect(() => () => adapter.dispose(), 'dsh-plugin-subscriptions: codex connections')
         adapters.set('codex', adapter)
         handles.set('codex', register('codex', adapter))
         break
@@ -2088,7 +2105,7 @@ export function apply(ctx: Context, config: Config): void {
   ), {
     get: () => poolCooldownEnabled(),
     set: enabled => applyPoolCooldown(enabled),
-  } satisfies PoolCooldownController)
+  } satisfies PoolCooldownController, () => codexMetrics.snapshot())
 
   // OpenCode-style cadence: a startup check (five-minute cache freshness),
   // then one hour between completed runs. Picker reads never schedule refreshes.

@@ -13,6 +13,34 @@ import { PoolAdapter } from '../src/providers/pool.js'
 import { PoolHealthRegistry } from '../src/providers/pool-health.js'
 import { PoolUsageTracker } from '../src/providers/pool-usage.js'
 import { poolKey } from '../src/providers/pool-family.js'
+import { streamAccountWithReplay } from '../src/providers/replay.js'
+import { withAssistantReasoning } from '../src/providers/chat-subscription.js'
+
+test('a direct model cannot replay reasoning after the marked account changes', async () => {
+  const target = { provider: 'kimi', model: 'kimi-for-coding' }
+  const messages: Message[] = []
+  const wire: Record<string, unknown>[][] = []
+  const adapter = {
+    async *streamAccount(options: GenerateOptions): AsyncIterable<StreamChunk> {
+      wire.push(withAssistantReasoning(options.messages, undefined, options))
+      yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: {
+        response: { kind: 'chat-subscription-reasoning', version: 1 },
+      } }
+    },
+  }
+  for await (const chunk of streamAccountWithReplay(adapter, { ...target, messages }, 'first')) {
+    if (chunk.type !== 'finish') continue
+    messages.push({ id: MessageId('marked'), role: 'assistant', source: { kind: 'model', ...target, replayState: chunk.replayState },
+      content: [{ type: 'reasoning', text: 'private' }, { type: 'text', text: 'portable' }] })
+  }
+  const original = structuredClone(messages)
+  for (const account of ['first', 'second']) {
+    for await (const _ of streamAccountWithReplay(adapter, { ...target, messages }, account)) { /* drain */ }
+  }
+  assert.equal(wire[1][0].reasoning_content, 'private')
+  assert.deepEqual(wire[2], [{ role: 'assistant', content: 'portable' }])
+  assert.deepEqual(messages, original)
+})
 
 for (const mode of ['independent', 'pool'] as const) test(`${mode} routes retain signed replay only for the originating account and model`, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'account-replay-'))

@@ -18,6 +18,7 @@ import type { GrokSession } from '../auth/store.js'
 import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import { projectToolHistory, reconcileResponsesToolCalls } from '../translate/history.js'
 import { resolveImages } from '../translate/resolved.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
 import type { ResponsesRequestInput } from '../translate/responses.js'
@@ -633,7 +634,7 @@ export function grokRequestBody(
   return {
     model: options.model,
     ...resolved.instructions === undefined ? {} : { instructions: resolved.instructions },
-    input: resolved.input,
+    input: reconcileResponsesToolCalls(resolved.input),
     ...options.tools !== undefined && options.tools.length > 0
       ? { tools: toResponsesTools(options.tools), tool_choice: 'auto', parallel_tool_calls: true }
       : {},
@@ -955,8 +956,9 @@ export class GrokAdapter extends LlmAdapter {
   }
 
   private async request(options: GenerateOptions, session: GrokSession, signal: AbortSignal): Promise<Response> {
-    const messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal)
-    const body = grokRequestBody(options, toResponsesInput(messages, options.system))
+    const modalities = this.options.models.find(entry => entry.id === options.model)?.inputModalities ?? grokModalities(options.model)
+    const messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal, undefined, undefined, !modalities.includes('image'))
+    const body = grokRequestBody(options, toResponsesInput(projectToolHistory(messages), options.system))
     return proxiedFetch(GROK_API_URL, {
       method: 'POST',
       headers: {

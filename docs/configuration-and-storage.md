@@ -18,6 +18,9 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
     # glm:
     #   station: bigmodel
     # codexClientVersion: '0.153.4'
+    # codexRequestZstd: true
+    # codexTransport: websocket-cached
+    # codexNativeCompact: true
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m
     claudeDeferTools: []
@@ -50,9 +53,32 @@ Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-
 | `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'google-ai-ultra' \| 'kimi' \| 'glm' \| 'qwen')[]` | All eight | Subset of provider routes to register. |
 | `glm.station` | `'bigmodel' \| 'zai'` | `'bigmodel'` | Station for new GLM logins (China or international). Saved accounts keep their own station for inference, catalogs, and quota. |
 | `codexClientVersion` | `string` | Auto (npm `@openai/codex` latest, fallback `0.153.4`) | Explicit `client_version` sent to the Codex `/models` catalog endpoint. When set, takes precedence and disables automatic npm lookup. Requires restarting DSH after change. |
+| `codexRequestZstd` | `boolean` | `false` | Experimental. Compress Codex Responses HTTP POST bodies of at least 16 KiB only when supported and smaller. On compression failure use plain JSON; on HTTP 415 for a compressed request retry once with plain JSON. Does not compress WebSocket frames or change sign-in, the catalog or token usage. |
+| `codexTransport` | `'sse' \| 'websocket' \| 'websocket-cached'` | `'sse'` | Experimental. `sse` keeps HTTP streaming; `websocket` reuses a connection but sends full input each turn; `websocket-cached` sends only new input when eligible. |
+| `codexNativeCompact` | `boolean` | `false` | Experimental. Precompact Codex summary requests before producing a portable text checkpoint. Normally adds one request and may increase latency and usage. |
 | `streamIdleTimeoutMs` | `number` (≥ `1`) | `300000` (5 min) | Maximum provider idle time in milliseconds while a single stream read is outstanding. |
 | `claudePromptCacheTtl` | `'5m' \| '1h'` | `'5m'` | Default Anthropic prompt-cache lifetime for Claude main conversations. Can be overridden without restart in **Settings → Subscriptions → Claude → Manage** (`provider-settings.json`). Compaction and session-title requests stay on `5m`. |
 | `claudeDeferTools` | `string[]` | `[]` | Claude only. Literal tool names or trailing-`*` prefixes (for example `mcp__*`; not regular expressions) sent with `defer_loading: true` alongside Anthropic's server-side tool search tool (`tool_search_tool_regex_20251119`). Empty leaves requests unchanged. |
+
+### Codex transport options
+
+Try `websocket` first to check network and proxy support, then opt into `websocket-cached` if needed. Set `sse` to disable persistent connections. Both modes keep `store: false` and require no host Pi AI upgrade. Requests without a session ID, titles and summary generation still use SSE. Optional precompaction uses a separate plain JSON request.
+
+- Each adapter keeps up to eight connections and closes them after 60 seconds of inactivity. Connections are isolated by account, session and model, and are not reused across credential or proxy route changes. Failed handshakes, a five-second handshake timeout, a busy connection or an entirely busy pool fall back to full SSE requests. A shorter stream idle timeout or caller cancellation takes precedence.
+- Only cached mode uses `previous_response_id` from the last successful response on that connection. The history (including the previous output), instructions, tools and other request settings must match; otherwise the full input is sent. The in-memory continuation record contains only a response ID, prefix length and digest, never written to disk. Smaller uploads do not guarantee lower token usage.
+- If the first frame explicitly rejects a continuation with `previous_response_not_found`, the adapter drops the connection and switches once to full SSE. The transport does not replay a request on a disconnect after sending or after partial output. Account pool and host retry policies still apply independently.
+
+### Codex native compaction and statistics
+
+`codexNativeCompact` is independent of WebSocket and Zstd. DSH still chooses when and what to compact. Only `purpose: compaction` calls ending in one text directive are eligible. Codex V2 replaces that directive with a `compaction_trigger` item for a streaming `POST /responses`. After `response.completed`, the adapter sends the validated compaction item and the original directive on the same account and model over SSE. DSH retains its ordinary text checkpoint; resuming, branching and switching models do not require the opaque items. This does not extend the model window or guarantee token savings.
+
+An unsupported trigger, incompatible result, decoded stream over 8 MiB or a transport failure during precompaction allows one ordinary summary using the full input. The preflight may already have incurred usage. An explicit HTTP 400/422 rejection of compacted input before streaming also permits one ordinary summary. No fallback on cancellation, watchdog timeout, credential failure, throttling, or a disconnect during the summary. Set `codexNativeCompact: false` to disable without affecting existing checkpoints.
+
+Open **Settings → Subscriptions → Codex → Codex transport, cache and token statistics** and refresh on demand. Totals cover inference and compaction across Codex accounts since plugin load, resetting on reload. These counters do not retain sessions, account identifiers or request contents, poll upstream quota or change existing usage-history storage.
+
+- Native preflight streams count under Compact, not SSE. Valid results count validated native items, not committed DSH checkpoints. A valid result can still be rejected during the SSE summary and trigger a fallback. Retries count again; incremental attempts are a subset of WebSocket. Unsent handshakes do not count. Rejected, cancelled after dispatch and unfinished attempts count as failures.
+- The baseline is the full JSON size for each attempt without delta transport or Zstd. Sent bytes measure payloads passed to the transport, not headers, frames, responses or confirmed delivery. Native precompaction and summarization count separately; the difference between the two byte totals does not measure native compaction savings.
+- Cached input share = cache-read tokens / total input tokens including cache reads. Output includes reasoning. Only valid reports count; no input displays `—`. Missing usage reports do not imply free requests.
 
 ### `rateLimit` Options
 

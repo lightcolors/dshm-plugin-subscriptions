@@ -10,6 +10,7 @@ import { llmErrorFromFailure } from '../providers/common.js'
 import * as llm from '@deepseek-ai/dsh-llm'
 import type { CompatibleContentBlock as ContentBlock, CompatibleMessage as Message, LegacyToolResultBlock as ToolResultBlock } from '../compat.js'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { toolMessageCallId } from './history.js'
 
 /** An image block with its bytes resolved to inline base64 for the wire. */
 export interface ResolvedImagePart {
@@ -52,7 +53,7 @@ export function withToolResultImages(messages: readonly TranslatableMessage[]): 
     if (message.role === 'tool') {
       const parts = message.content.filter((part): part is ResolvedImagePart => part.type === 'image' && 'dataBase64' in part)
       if (parts.length > 0) {
-        images.push({ type: 'text', text: toolResultImagesLabel(String(message.toolCallId)) }, ...parts)
+        images.push({ type: 'text', text: toolResultImagesLabel(toolMessageCallId(message)) }, ...parts)
       }
     }
     for (const block of message.content) {
@@ -262,6 +263,8 @@ export function offloadedImageAccess(
  *   downscaled while the stored attachment and history stay untouched.
  * @param mapHostPath - the mounted filesystem's host-path mapping; when
  *   present, offload placeholders name a read-only copy the model can reopen.
+ * @param textOnly - also project legacy nested images that the host's
+ *   top-level text-only projection cannot see, without reading their bytes.
  * @returns the same messages with image blocks resolved for the translators.
  */
 export async function resolveImages(
@@ -270,6 +273,7 @@ export async function resolveImages(
   signal?: AbortSignal,
   limit?: ImageRequestLimit,
   mapHostPath?: HostPathMapper,
+  textOnly = false,
 ): Promise<readonly TranslatableMessage[]> {
   const hasImage = (block: ContentBlock): boolean => block.type === 'image'
     || (block.type === 'tool-result' && block.content.some(hasImage))
@@ -279,7 +283,7 @@ export async function resolveImages(
   const hasRetainedImage = (block: ContentBlock): boolean => block.type === 'image'
     ? !('offloaded' in block && block.offloaded === true)
     : block.type === 'tool-result' && block.content.some(hasRetainedImage)
-  if (attachments === undefined && messages.some(message => message.content.some(hasRetainedImage))) {
+  if (!textOnly && attachments === undefined && messages.some(message => message.content.some(hasRetainedImage))) {
     throw llmErrorFromFailure({
       message: 'dsh-plugin-subscriptions: the request carries an image but no attachments service is mounted; '
         + 'image input requires the harness attachment store',
@@ -306,6 +310,11 @@ export async function resolveImages(
       return [{ ...block, content: (await Promise.all(block.content.map(part => resolveBlock(part)))).flat() }]
     }
     if (block.type !== 'image') return [block]
+    if (textOnly) {
+      const format = (llm as { textOnlyImageText?: (ref: ImageAttachmentRef) => string }).textOnlyImageText
+      return [{ type: 'text', text: format?.(block.attachment)
+        ?? `[image omitted because this model accepts text only; ${block.attachment.attachmentId}]` }]
+    }
     if ('offloaded' in block && block.offloaded === true) {
       // New hosts own the omission decision. Never restore omitted bytes,
       // including when the original attachment is no longer readable.

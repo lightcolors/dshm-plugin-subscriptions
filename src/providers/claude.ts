@@ -18,6 +18,7 @@ import type { ClaudeSession } from '../auth/store.js'
 import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import { projectToolHistory } from '../translate/history.js'
 import { hostSupportsImageOffload, IMAGE_OFFLOAD_REQUIRED, requiredImageOffloadCount, resolveImages } from '../translate/resolved.js'
 import type { HostPathMapper, ImageRequestLimit, TranslatableMessage } from '../translate/resolved.js'
 import {
@@ -1171,8 +1172,10 @@ export class ClaudeAdapter extends LlmAdapter {
     replayThinking = true,
     allowFast = true,
   ): Promise<{ response: Response; binding: ThinkingBinding; replayedThinking: number; fast: boolean }> {
+    const configured = this.options.models.find(entry => entry.id === options.model)
     const messages = await resolveImages(
       options.messages, this.options.resolveAttachments?.(), signal, CLAUDE_IMAGE_LIMIT, this.options.resolveHostPathMapper?.(),
+      configured?.inputModalities?.includes('image') === false,
     )
     if (hostSupportsImageOffload()) {
       const offloadImages = requiredImageOffloadCount(messages, CLAUDE_REQUEST_IMAGE_BUDGET)
@@ -1187,15 +1190,14 @@ export class ClaudeAdapter extends LlmAdapter {
       }
     }
     const disc = await this.discovered(options.model)
-    const maxTokens = options.maxTokens
-      ?? claudeMaxTokens(this.options.models.find(entry => entry.id === options.model), disc)
+    const maxTokens = options.maxTokens ?? claudeMaxTokens(configured, disc)
     const thinking = this.thinkingParam(disc?.thinkingType, maxTokens)
     const effort = options.reasoningEffort !== undefined && disc?.reasoning !== undefined
       ? String(options.reasoningEffort)
       : undefined
     const cacheTtl = this.options.promptCacheTtlOverride?.() ?? this.options.promptCacheTtl
     const built = claudeRequest(
-      options, messages, maxTokens, thinking, effort, cacheTtl, replayThinking, this.options.deferToolPatterns?.() ?? [],
+      options, projectToolHistory(messages), maxTokens, thinking, effort, cacheTtl, replayThinking, this.options.deferToolPatterns?.() ?? [],
     )
     const bound = (built.body.thinking as Record<string, unknown> | undefined)?.block_binding !== undefined
     // Auxiliary requests (compaction, session titles) stay at standard speed:

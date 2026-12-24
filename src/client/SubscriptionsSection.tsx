@@ -27,6 +27,7 @@ import {
   resetConsumeMessageKey,
 } from './reset-action.js'
 import type { ResetConfirmationDetails } from './reset-action.js'
+import { CodexStats } from './CodexStats.js'
 import { ProviderAccountManager } from './ProviderAccountManager.js'
 import { ProviderActionIcon } from './ProviderActionIcon.js'
 import { ProviderRefreshButton } from './ProviderRefreshButton.js'
@@ -1256,6 +1257,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
               <p style={styles.statusLine}>{status.detail}</p>
             )}
             {errors[id] !== undefined && <p style={styles.errorLine}>{errors[id]}</p>}
+            {id === 'codex' && <CodexStats rpc={rpc} t={t} />}
             {accounts.map((account) => {
               const usageKey = `${id}:${account.key}`
               const usage = usages[usageKey] ?? (showingPreview ? readUsageCache(rpc, usageKey) : undefined)

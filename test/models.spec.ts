@@ -50,6 +50,24 @@ test('Codex projects current harness tool messages into correlated Responses out
   ])
 })
 
+test('Codex accepts imported tool_call_id and never pairs a stale or duplicate response with a later call', () => {
+  const messages = projectCodexMessages([{ role: 'tool', tool_call_id: 'imported', content: [{ type: 'text', text: 'ok' }] }])
+  assert.deepEqual(toResponsesInput(messages).input, [{ type: 'function_call_output', call_id: 'imported', output: 'ok' }])
+  const call = { type: 'function_call', call_id: 'imported', name: 'read', arguments: '{}' }
+  const answer = (output: string) => ({ type: 'function_call_output', call_id: 'imported', output })
+  const input = [answer('stale'), call, answer('first'), answer('duplicate'), call, answer('second'),
+    { ...call, call_id: 'call_imported_1' }]
+  const original = structuredClone(input)
+  const project = () => codexRequestBody({ provider: 'codex', model: 'test', messages: [] }, { input }, false).input
+  const wire = project()
+  assert.deepEqual(wire.map(i => i.call_id), ['imported', 'imported', 'call_imported_2', 'call_imported_2', 'call_imported_1', 'call_imported_1'])
+  assert.equal(wire[1].output, 'first')
+  assert.equal(wire[3].output, 'second')
+  assert.match(String(wire[5].output), /outcome is unknown/)
+  assert.deepEqual(wire, project())
+  assert.deepEqual(input, original)
+})
+
 test('Codex context overrides clamp per account, restore defaults, and distrust missing maxima', async () => {
   let requested: number | undefined = 512_000
   const sessions = {
@@ -940,6 +958,22 @@ test('claudeRequestBody keeps auxiliary calls (compaction, session titles) on fi
     history, 32_000, undefined, undefined, '1h',
   )
   assert.deepEqual(cacheMarkers(ordinary), Array(4).fill({ type: 'ephemeral', ttl: '1h' }), 'ordinary requests still get 1h')
+})
+
+test('Codex transport defaults to SSE and accepts only explicit websocket modes', () => {
+  const parse = Config as unknown as (value: unknown) => { codexTransport: string }
+  assert.equal(parse({}).codexTransport, 'sse')
+  for (const codexTransport of ['sse', 'websocket', 'websocket-cached']) {
+    assert.equal(parse({ codexTransport }).codexTransport, codexTransport)
+  }
+  assert.throws(() => parse({ codexTransport: 'auto' }))
+})
+
+test('Codex request compression requires an explicit opt-in', () => {
+  const parse = Config as unknown as (value: unknown) => { codexRequestZstd: boolean }
+  assert.equal(parse({}).codexRequestZstd, false)
+  assert.equal(parse({ codexRequestZstd: true }).codexRequestZstd, true)
+  assert.equal(parse({ codexRequestZstd: false }).codexRequestZstd, false)
 })
 
 test('the plugin Config accepts 5m and 1h for claudePromptCacheTtl, defaults to 5m, and rejects the rest', () => {

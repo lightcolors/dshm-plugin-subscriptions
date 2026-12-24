@@ -13,7 +13,9 @@ const SUBSCRIPTIONS_AUTH_CHANNEL = '/api'
 const SUBSCRIPTIONS_AUTH_PREFIX = 'subscriptions-auth.'
 
 /** Business error returned by a `subscriptions-auth` endpoint (error branch message). */
-export class SubscriptionsAuthError extends Error {}
+export class SubscriptionsAuthError extends Error {
+  constructor(message: string, readonly code?: string) { super(message) }
+}
 
 /** Readable message of a caught value: an Error's message, else its string form. */
 export function messageOf(error: unknown): string {
@@ -42,7 +44,7 @@ export async function callSubscriptionsAuth<T>(rpc: ConnectionHandle['rpc'], end
   }
   if (!result.ok) {
     if (usageKey) failUsage(rpc, usageKey)
-    throw new SubscriptionsAuthError(result.error.message)
+    throw new SubscriptionsAuthError(result.error.message, result.error.code)
   }
   let value = result.value
   if (usageKey) {

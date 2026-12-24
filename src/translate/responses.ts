@@ -21,6 +21,7 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { parseSse } from './sse.js'
+import { describeCall, toolMessageCallId } from './history.js'
 import { withToolResultImages } from './resolved.js'
 import type { ResolvedToolResultBlock, TranslatableMessage } from './resolved.js'
 
@@ -80,7 +81,7 @@ function toolResultText(block: ResolvedToolResultBlock): string {
 export function toResponsesInput(
   messages: readonly TranslatableMessage[],
   system?: string,
-  reasoningFor?: (callId: string) => readonly ReasoningReplayItem[] | undefined,
+  reasoningFor?: (callId: string, message: TranslatableMessage) => readonly ReasoningReplayItem[] | undefined,
 ): ResponsesRequestInput {
   const input: Record<string, unknown>[] = []
   const systemTexts: string[] = []
@@ -99,12 +100,9 @@ export function toResponsesInput(
     // Current harness tool results are first-class role=tool messages.
     // Responses represents their text as function_call_output items.
     if (message.role === 'tool') {
-      const callId = message.toolCallId ?? message.tool_call_id
-        ?? (message.source?.kind === 'tool' ? String(message.source.callId) : undefined)
-      if (callId === undefined) throw new LlmError('tool result has no call id', 'INVALID_REQUEST')
       input.push({
         type: 'function_call_output',
-        call_id: callId,
+        call_id: toolMessageCallId(message),
         output: message.content.map(block => block.type === 'text' ? block.text : '').join(''),
       })
       continue
@@ -122,8 +120,14 @@ export function toResponsesInput(
           content.push({ type: role === 'assistant' ? 'output_text' : 'input_text', text: block.text })
           break
         case 'tool-call': {
+          if (role !== 'assistant') {
+            // A settled subagent's calls in a user notice are narrative, not
+            // requests for another tool round (and have no matching output).
+            content.push({ type: 'input_text', text: describeCall(block) })
+            break
+          }
           flushMessage()
-          const encrypted = reasoningFor?.(String(block.id))
+          const encrypted = reasoningFor?.(String(block.id), message)
           if (encrypted !== undefined && encrypted !== lastReplay) {
             for (const item of encrypted) {
               input.push({
@@ -214,6 +218,7 @@ export interface ResponsesStreamEvent {
   item?: {
     type?: string
     id?: string
+    role?: string
     call_id?: string
     name?: string
     arguments?: string
@@ -226,6 +231,7 @@ export interface ResponsesStreamEvent {
     content?: Array<{ type?: string; text?: string }>
   }
   response?: {
+    id?: string
     status?: string
     output?: NonNullable<ResponsesStreamEvent['item']>[]
     usage?: ResponsesUsage
@@ -279,7 +285,7 @@ export function mapResponsesUsage(usage: ResponsesUsage): TokenUsage {
  * @param headers - the error payload's `headers` member, when present.
  * @returns the wait in ms, or undefined when the payload carried none.
  */
-function retryAfterMsFromPayload(headers: unknown): number | undefined {
+export function retryAfterMsFromPayload(headers: unknown): number | undefined {
   if (typeof headers !== 'object' || headers === null) return undefined
   const record = headers as Record<string, unknown>
   for (const [name, multiplier] of [['retry-after-ms', 1], ['retry-after', 1000]] as const) {

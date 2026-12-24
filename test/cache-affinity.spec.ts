@@ -7,6 +7,7 @@ import { deterministicSessionId } from '../src/providers/common.js'
 import { CodexAdapter, CODEX_API_URL } from '../src/providers/codex.js'
 import { GrokAdapter, GROK_API_URL } from '../src/providers/grok.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
+import { isolatedProxyHome } from './isolated-proxy-home.js'
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 
@@ -32,6 +33,7 @@ test('missing and empty session IDs receive independent random UUIDs', () => {
 
 for (const provider of ['codex', 'grok'] as const) {
   test(`${provider}: dispatch preserves the intended session and cache-key behavior`, async (t) => {
+    await isolatedProxyHome(t)
     const session = {
       accessToken: 'synthetic-access', refreshToken: 'synthetic-refresh',
       expiresAt: Date.now() + 3_600_000, accountId: 'synthetic-account',

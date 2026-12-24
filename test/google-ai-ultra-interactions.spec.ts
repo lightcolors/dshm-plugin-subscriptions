@@ -110,6 +110,24 @@ test('Interactions builds stateless typed history with replay, tool results and 
   assert.deepEqual(googleToolParameters(recursive), { type: 'object', ...recursive })
 })
 
+test('Interactions distinguishes schema references from literal keys, booleans and overlapping constraints', () => {
+  const literal = { $ref: '#/$defs/example' }
+  const schema = {
+    type: 'object', properties: {
+      $ref: { type: 'string' }, properties: { $ref: '#/$defs/example' }, banned: { $ref: '#/$defs/never' },
+      data: { type: 'object', const: literal, default: literal, examples: [literal] },
+    }, $defs: { example: { type: 'string' }, never: false },
+  }
+  const before = structuredClone(schema)
+  assert.deepEqual(googleToolParameters(schema), {
+    type: 'object', properties: { ...schema.properties, properties: { type: 'string' }, banned: false },
+  })
+  assert.deepEqual(schema, before)
+  const conflict = { type: 'object', properties: { key: { $ref: '#/$defs/value', minLength: 2 } },
+    $defs: { value: { type: 'string', minLength: 5 } } }
+  assert.deepEqual(googleToolParameters(conflict), conflict)
+})
+
 test('Interactions drops unsigned reasoning on same-model history and provider or model switches', () => {
   const replayState = { response: { kind: provider, version: 1 }, blocks: [{ thoughtSignature: 'foreign-signature' }] }
   for (const source of [
@@ -131,20 +149,25 @@ test('Interactions drops unsigned reasoning on same-model history and provider o
 
 test('the fixed catalog uses supported thinking bounds, output limits, and a normalized endpoint', async () => {
   const { adapter } = await harness(async () => { throw new Error('listing must not fetch') })
-  assert.deepEqual((await adapter.listModels(provider)).map(item => item.id), [
-    'gemini-4-hydrogen', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-3.5-flash-lite', 'gemini-flash-lite-latest',
-  ])
-  const defaults = ['high', 'high', 'medium', 'low', 'low']
-  for (const [i, entry] of GOOGLE_AI_ULTRA_MODELS.entries()) {
-    const info = await adapter.resolveModel(provider, entry.id)
+  const bounds = [
+    ['gemini-4-hydrogen', 'low', 'high', 'xhigh'],
+    ['gemini-helium', 'minimal', 'high', 'xhigh'],
+    ['gemini-4-neon', 'low', 'high', 'xhigh'],
+    ['gemini-4-carbon', 'low', 'medium', 'high'],
+    ['gemini-3.5-flash-lite', 'minimal', 'low', 'high'],
+    ['gemini-flash-lite-latest', 'minimal', 'low', 'high'],
+  ] as const
+  assert.deepEqual((await adapter.listModels(provider)).map(item => item.id), bounds.map(([id]) => id))
+  for (const [id, minimum, defaultEffort, maximum] of bounds) {
+    const info = await adapter.resolveModel(provider, id)
     assert.equal(info.context?.contextWindow, 1_048_576)
     assert.equal(info.defaultMaxTokens, 65_536)
     assert.deepEqual(info.inputModalities, ['text', 'image'])
-    assert.equal(info.reasoning?.defaultEffort, defaults[i])
-    assert.equal(request({ model: entry.id }).generation_config.thinking_level, defaults[i])
-    assert.equal(request({ model: entry.id, reasoningEffort: ReasoningEffortId('xhigh') }).generation_config.thinking_level, i < 2 ? 'xhigh' : 'high')
-    assert.equal(request({ model: entry.id, reasoningEffort: ReasoningEffortId('off') }).generation_config.thinking_level, i < 3 ? 'low' : 'minimal')
-    assert.equal(request({ model: entry.id, reasoningEffort: ReasoningEffortId('off') }).generation_config.thinking_summaries, undefined)
+    assert.equal(info.reasoning?.defaultEffort, defaultEffort)
+    assert.equal(request({ model: id }).generation_config.thinking_level, defaultEffort)
+    assert.equal(request({ model: id, reasoningEffort: ReasoningEffortId('xhigh') }).generation_config.thinking_level, maximum)
+    assert.equal(request({ model: id, reasoningEffort: ReasoningEffortId('off') }).generation_config.thinking_level, minimum)
+    assert.equal(request({ model: id, reasoningEffort: ReasoningEffortId('off') }).generation_config.thinking_summaries, undefined)
   }
   assert.equal(request({ model: 'models/' + model }).model, model)
   assert.equal(googleInteractionsUrl(), 'https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota')
@@ -350,6 +373,77 @@ test('Google classifies auth, entitlement, invalid requests, and server failures
     assert.equal(result.code, code)
     assert.equal(result.retryable, retryable)
     assert.match(result.message, message)
+  }
+})
+
+test('Helium preserves the five thinking levels, images and recursive tools without replaying another model’s signature', () => {
+  const parameters = { type: 'object', properties: { value: { $ref: '#/$defs/value' } }, $defs: {
+    value: { anyOf: [{ type: 'string' }, { type: 'array', items: { $ref: '#/$defs/value' } }] },
+  } }
+  const tools = Array.from({ length: 101 }, (_, i) => ({ name: `tool_${i}`, description: 'Fixture', parameters: i === 100 ? parameters : {} }))
+  const replayState = { response: { kind: provider, version: 1 }, blocks: [{ thoughtSignature: 'hydrogen-only' }] }
+  for (const level of ['minimal', 'low', 'medium', 'high', 'xhigh']) {
+    const body = request({ model: 'gemini-helium', tools, reasoningEffort: ReasoningEffortId(level) }, [
+      { role: 'assistant', source: { kind: 'model', provider, model, replayState }, content: [text('Earlier')] },
+      { role: 'user', content: [text('Inspect'), image] },
+    ])
+    assert.equal(body.model, 'gemini-helium')
+    assert.equal(body.store, false)
+    assert.equal(body.generation_config.thinking_level, level)
+    assert.equal(body.tools?.length, 101)
+    assert.deepEqual(body.tools?.[100]?.parameters, parameters)
+    assert.deepEqual(body.input, [
+      { type: 'model_output', content: [text('Earlier')] },
+      { type: 'user_input', content: [text('Inspect'), { type: 'image', mime_type: 'image/png', data: 'AQID' }] },
+    ])
+  }
+})
+
+test('400 diagnostics preserve only known field prefixes and never echo request data', () => {
+  const error = {
+    status: 'INVALID_ARGUMENT', message: 'Bearer private-token; invalid image',
+    details: [detail('BadRequest', { fieldViolations: [
+      { field: 'private-field' },
+      { field: 'request.tools[100].parameters.properties.private-name', description: 'private-data' },
+    ] })],
+  }
+  for (const body of [{ error }, JSON.stringify({ error }), `event: error\ndata: ${JSON.stringify({ error })}\n\n`]) {
+    const result = classifyGoogleAiUltraError(undefined, body)
+    assert.equal(result.message, 'Google AI Ultra rejected the request (HTTP 400). Invalid field: tools[100].parameters.')
+    assert.equal(result.kind, 'invalid_argument')
+    assert.equal(result.code, 'HTTP_400')
+    assert.equal(result.retryable, false)
+  }
+  for (const [field, expected] of [
+    ['input[7].content[0].private-name', 'input[7].content[0]'],
+    ['generation_config.thinking_level', 'generation_config.thinking_level'],
+    ['model', 'model'],
+  ] as const) {
+    const details = [detail('BadRequest', { field_violations: [{ field }] })]
+    assert.equal(classifyGoogleAiUltraError(400, { details }).message, `Google AI Ultra rejected the request (HTTP 400). Invalid field: ${expected}.`)
+  }
+  for (const [text, hint] of [['invalid image', /input image/], ['thinking_level', /reasoning level/],
+    ['JSON schema', /tool definitions/], ['tools[42].parameters', /tool definitions/], ['unknown', /model settings/]] as const) {
+    const result = classifyGoogleAiUltraError(400, { message: `${text}: private-token`, details: [detail('BadRequest', { fieldViolations: [{ field: 'modelSecret' }] })] })
+    assert.match(result.message, hint)
+    assert.doesNotMatch(result.message, /private|modelSecret/)
+  }
+})
+
+test('HTTP and in-band 400s fail once without refreshing, retrying or leaking details', async () => {
+  const error = { code: 3, message: 'private-token', details: [detail('BadRequest', { fieldViolations: [{ field: 'tools[0].parameters' }] })] }
+  for (const response of [Response.json({ error }, { status: 400 }), sse([{ event_type: 'error', error }])]) {
+    let requests = 0
+    const { adapter, sessions, waits } = await harness(async () => { requests++; return response })
+    await assert.rejects(run(adapter.stream(base)), (err: LlmError) => {
+      assert.equal(err.code, 'HTTP_400')
+      assert.match(err.message, /tools\[0\]\.parameters/)
+      assert.doesNotMatch(err.message, /private-token/)
+      return true
+    })
+    assert.equal(requests, 1)
+    assert.deepEqual(sessions, [['primary', undefined]])
+    assert.deepEqual(waits, [])
   }
 })
 

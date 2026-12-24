@@ -638,6 +638,19 @@ export async function proxySetConfig(input: ProxyInput): Promise<ProxyConfigView
   return proxyGetConfig()
 }
 
+/** Shared route selection. A changed agent also invalidates an upgraded connection. */
+export async function subscriptionDispatcher(input: RequestInfo | URL): Promise<ProxyAgent | undefined> {
+  await ensureReady()
+  await refreshAutoRoute()
+  if (!current.enabled || agent === undefined) return
+  let hostname = ''
+  try {
+    const url = typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL(input.url)
+    hostname = url.hostname
+  } catch { /* Invalid URLs still go through the normal request error path. */ }
+  return matchesBypass(hostname, route.bypass) ? undefined : agent
+}
+
 /**
  * The fetch caller all subscription code uses: routes through the configured
  * proxy unless the host bypasses it. Identity-passthrough otherwise: the host
@@ -649,19 +662,7 @@ export async function proxySetConfig(input: ProxyInput): Promise<ProxyConfigView
  * host's global fetch.
  */
 export async function proxiedFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
-  await ensureReady()
-  await refreshAutoRoute()
-  let dispatcher: ProxyAgent | undefined
-  if (current.enabled && agent !== undefined) {
-    let hostname = ''
-    try {
-      const url = typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL(input.url)
-      hostname = url.hostname
-    } catch {
-      hostname = ''
-    }
-    if (!matchesBypass(hostname, route.bypass)) dispatcher = agent
-  }
+  const dispatcher = await subscriptionDispatcher(input)
   if (dispatcher === undefined) return fetch(input, init)
   const proxied = { ...init, dispatcher } as RequestInit
   return dispatchFetch(input, proxied)

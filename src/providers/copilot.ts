@@ -28,6 +28,7 @@ import type { CopilotSession } from '../auth/store.js'
 import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import { projectToolHistory, reconcileResponsesToolCalls, sameModel, UNKNOWN_TOOL_OUTCOME } from '../translate/history.js'
 import {
   hostSupportsImageOffload,
   IMAGE_OFFLOAD_REQUIRED,
@@ -389,7 +390,9 @@ export async function fetchCopilotModels(
         && maxOutputTokens > 0
         ? { maxOutputTokens }
         : {},
-      inputModalities: entry.capabilities?.supports?.vision === true ? ['text', 'image'] : ['text'],
+      ...typeof entry.capabilities?.supports?.vision === 'boolean'
+        ? { inputModalities: entry.capabilities.supports.vision ? ['text', 'image'] : ['text'] }
+        : {},
       ...reasoning === undefined ? {} : { reasoning },
       ...wire === undefined ? {} : { copilotWire: wire },
       ...responsesSupported ? { copilotResponses: true } : {},
@@ -448,7 +451,7 @@ const COPILOT_CALL_ID_PREFIX = 'call_'
 const COPILOT_CALL_ID_PATTERN = /^[a-zA-Z0-9_-]+$/
 
 /** Text marking a repaired tool output as an unknown outcome; the model must verify before retrying. */
-export const COPILOT_UNKNOWN_TOOL_OUTCOME = 'The tool call has no recorded result. Its outcome is unknown; verify external state before retrying any operation that may have side effects.'
+export const COPILOT_UNKNOWN_TOOL_OUTCOME = UNKNOWN_TOOL_OUTCOME
 
 /**
  * The output cap for one Copilot model: configuration may lower the default,
@@ -724,43 +727,7 @@ export function sanitizeCopilotResponsesInput(
     }
     return item
   })
-  const calls = new Set<string>()
-  const outputs = new Set<string>()
-  let hasDuplicateOutput = false
-  for (const item of normalized) {
-    if (item.type === 'function_call' && typeof item.call_id === 'string') {
-      calls.add(item.call_id)
-    } else if (item.type === 'function_call_output' && typeof item.call_id === 'string') {
-      if (outputs.has(item.call_id)) hasDuplicateOutput = true
-      outputs.add(item.call_id)
-    }
-  }
-  const missing = new Set([...calls].filter(callId => !outputs.has(callId)))
-  if (missing.size === 0 && !hasDuplicateOutput && [...outputs].every(callId => calls.has(callId))) {
-    return normalized
-  }
-  const balanced: ResponsesRequestInput['input'] = []
-  const emittedOutputs = new Set<string>()
-  for (const item of normalized) {
-    if (item.type === 'function_call_output') {
-      if (typeof item.call_id !== 'string' || !calls.has(item.call_id) || emittedOutputs.has(item.call_id)) {
-        continue
-      }
-      emittedOutputs.add(item.call_id)
-      balanced.push(item)
-      continue
-    }
-    balanced.push(item)
-    if (item.type === 'function_call' && typeof item.call_id === 'string' && missing.delete(item.call_id)) {
-      emittedOutputs.add(item.call_id)
-      balanced.push({
-        type: 'function_call_output',
-        call_id: item.call_id,
-        output: COPILOT_UNKNOWN_TOOL_OUTCOME,
-      })
-    }
-  }
-  return balanced
+  return reconcileResponsesToolCalls(normalized)
 }
 
 /**
@@ -1334,12 +1301,19 @@ export class CopilotAdapter extends LlmAdapter {
       const discovered = configuredWire === undefined ? await this.discovered(options.model) : undefined
       const wire = copilotRequestWire(configuredWire ?? discovered, options)
       const maxOutputTokens = discovered?.maxOutputTokens
+      // A pinned protocol must not trigger discovery. Prefer already-known
+      // catalog capabilities over configured defaults, as resolveOwnModel does.
+      const cached = account === undefined || account === this.catalogOwner ? this.catalog : this.accountCatalogs.get(account)
+      const modalities = discovered?.inputModalities
+        ?? (this.options.discovery ? cached?.lastKnown()?.find(entry => entry.id === options.model)?.inputModalities : undefined)
+        ?? this.options.models.find(entry => entry.id === options.model)?.inputModalities
+      const textOnly = modalities?.includes('image') === false
       let session = await this.options.tokens.session(account)
       // Replay scope: account identity × conversation × model (see
       // replayScope); a Copilot-token refresh preserves the GitHub token, so
       // the 401 retry below reuses it too.
       const scope = this.replayScope(session.refreshToken, options)
-      let response = await this.request(options, session, watchdog.signal, wire, scope, maxOutputTokens)
+      let response = await this.request(options, session, watchdog.signal, wire, scope, textOnly, maxOutputTokens)
       if (response.status === 401) {
         // One forced refresh + retry on an unexpired-but-rejected token. The
         // editor version is force-refreshed too: a 401 `IDE token expired`
@@ -1347,7 +1321,7 @@ export class CopilotAdapter extends LlmAdapter {
         // Editor-Version header fixes that (a new token does not).
         await latestVsCodeVersion(this.options.fetchFn ?? proxiedFetch, true)
         session = await this.options.tokens.session(account, true)
-        response = await this.request(options, session, watchdog.signal, wire, scope, maxOutputTokens)
+        response = await this.request(options, session, watchdog.signal, wire, scope, textOnly, maxOutputTokens)
       }
       if (!response.ok) {
         throw await httpLlmError(response, 'copilot API', {
@@ -1364,10 +1338,17 @@ export class CopilotAdapter extends LlmAdapter {
       const pulse = (): void => { watchdog.pulse() }
       if (wire === 'responses') {
         // The normalizer doubles as the capture point for completed reasoning.
+        let captured = false
         const normalizer = new CopilotResponsesItemNormalizer((callIds, items) => {
           this.captureReasoning(scope, callIds, items)
+          captured = scope !== undefined
         })
-        yield* streamResponses(response.body, pulse, event => normalizer.push(event))
+        for await (const chunk of streamResponses(response.body, pulse, event => normalizer.push(event))) {
+          // Bind alias histories to the actual route, never persist the cached items.
+          if (captured && chunk.type === 'finish' && chunk.reason.kind === 'tool-calls') {
+            yield { ...chunk, replayState: { response: { kind: 'copilot-responses', version: 1 } } }
+          } else yield chunk
+        }
       } else {
         yield* streamChatCompletions(response.body, pulse)
       }
@@ -1384,6 +1365,7 @@ export class CopilotAdapter extends LlmAdapter {
     signal: AbortSignal,
     wire: CopilotWire,
     replayScopeKey: string | undefined,
+    textOnly: boolean,
     maxOutputTokens?: number,
   ): Promise<Response> {
     const messages = await resolveImages(
@@ -1392,8 +1374,10 @@ export class CopilotAdapter extends LlmAdapter {
       signal,
       COPILOT_IMAGE_LIMIT,
       this.options.resolveHostPathMapper?.(),
+      textOnly,
     )
-    const hasVision = hasVisionBlocks(messages)
+    const history = projectToolHistory(messages)
+    const hasVision = hasVisionBlocks(history)
     const effectiveOptions = maxOutputTokens !== undefined
       && options.maxTokens !== undefined
       && options.maxTokens > maxOutputTokens
@@ -1401,12 +1385,12 @@ export class CopilotAdapter extends LlmAdapter {
       : options
     const body = wire === 'responses'
       ? copilotResponsesRequestBody(effectiveOptions, toResponsesInput(
-        messages,
+        history,
         effectiveOptions.system,
-        // Captured completed reasoning replays ahead of its tool call.
-        callId => this.replayFor(replayScopeKey, callId),
+        // A foreign turn may reuse an id in this conversation's cache.
+        (callId, message) => sameModel(message, effectiveOptions) ? this.replayFor(replayScopeKey, callId) : undefined,
       ))
-      : copilotChatRequestBody(effectiveOptions, toChatMessages(messages, effectiveOptions.system))
+      : copilotChatRequestBody(effectiveOptions, toChatMessages(history, effectiveOptions.system))
     const response = await proxiedFetch(wire === 'responses' ? COPILOT_RESPONSES_URL : COPILOT_API_URL, {
       method: 'POST',
       headers: {

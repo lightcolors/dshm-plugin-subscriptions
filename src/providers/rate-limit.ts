@@ -216,6 +216,11 @@ export function resetFromFields(
   return earliest
 }
 
+/** Codex uses the same window rejection fields in HTTP bodies and WebSocket errors. */
+export function codexWindowReset(value: unknown, now: number): number | undefined {
+  return resetFromFields(value, ['resets_in_seconds', 'reset_after_seconds', 'resets_at', 'reset_at'], now)
+}
+
 /**
  * The earliest of several candidate reset instants, ignoring absent ones. The
  * earliest is the one that matters: it is the first moment any of the reported
