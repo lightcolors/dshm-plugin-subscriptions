@@ -1,6 +1,6 @@
-/** Pass the verified pack-local-rc output dir. No real profile or online requests. */
+/** Pass the verified pack-local-rc output dir and optional version (default rc.1). No real profile or online requests. */
 import assert from 'node:assert/strict'
-import { createRequire, registerHooks, isBuiltin } from 'node:module'
+import { createRequire, findPackageJSON, registerHooks, isBuiltin } from 'node:module'
 import { readFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -16,7 +16,12 @@ delete process.env.DSH_PROFILE
 const prereq = host('semver'), { Context } = host('@deepseek-ai/cordis')
 const text = f => readFileSync(f,'utf8')
 const read = f => JSON.parse(text(f))
-const pkg = 'dsh-plugin-subscriptions', stable = '0.11.2-local.2', rc = '0.11.2-local.3-rc.1'
+// Install dir may be the CLI package itself or the deployment root with hoisted peers.
+const dshVersion = read(findPackageJSON('@deepseek-ai/dsh',core)).version
+const pkg = 'dsh-plugin-subscriptions', stable = '0.11.2-local.2', previous = '0.11.2-local.3-rc.1'
+const rc = process.argv[3] ?? previous
+assert.ok([previous, '0.11.2-local.3-rc.2'].includes(rc), 'Unsupported local RC')
+const sequence = rc === previous ? [stable,rc,stable] : [stable,previous,rc,previous,rc,stable]
 const versions = {}, modules = new Set()
 const settings = read(`releases/${stable}/codex-settings.json`)
 const providers = ['codex','claude','grok','copilot','google-ai-ultra','kimi','glm','qwen']
@@ -50,14 +55,14 @@ const { LlmRuntime } = host('@deepseek-ai/dsh-llm')
 const llm = new LlmRuntime(ctx)
 const active = llm.adapters
 ctx.provide('connection',{fetch:{register(r){assert.ok(!routes.has(r.path));routes.set(r.path,r);return async()=>routes.delete(r.path)}}})
-for (const v of [stable,rc,stable]) {
+for (const v of sequence) {
   const root = join(dir,v,'package'), m = read(join(root,'package.json'))
   assert.equal(m.name,pkg);assert.equal(m.version,v)
   for (const [dep,range] of Object.entries({...m.peerDependencies,...m.dependencies})) {
-    const version = dep==='undici'?local('undici/package.json').version:read(join(process.env.DSH_INSTALL_DIR,'node_modules',dep,'package.json')).version
+    const version = dep==='undici'?local('undici/package.json').version:read(findPackageJSON(dep,core)).version
     assert.ok(prereq.satisfies(version,range,{includePrerelease:true}),dep);versions[dep]=version
   }
-  if (m.engines) assert.ok(prereq.satisfies(versions['@deepseek-ai/dsh-llm'],m.engines.dsh))
+  if (m.engines) assert.ok(prereq.satisfies(dshVersion,m.engines.dsh))
   const plugin = await import(pathToFileURL(join(root,m.main)))
   assert.equal(plugin.name,pkg)
   const parsed = configs.map(c=> {
@@ -80,7 +85,7 @@ for (const v of [stable,rc,stable]) {
     while (!routes.size && Date.now()<deadline) await new Promise(r=>setImmediate(r))
     for(const p of providers)assert.ok(active.has(p),p)
     const paths = [...routes.keys()].sort();reference ??= paths
-    assert.deepEqual(paths,v===rc?[...reference,'/api/subscriptions-auth.accountDiagnostics'].sort():reference)
+    assert.deepEqual(paths,v===stable?reference:[...reference,'/api/subscriptions-auth.accountDiagnostics'].sort())
     const method = 'subscriptions-auth.codexMetrics',path = '/api/'+method
     const response = await routes.get(path).fetch(new Request('http://127.0.0.1'+path,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({type:'client-request',rpcId:'offline',method,payload:{}})}))
     assert.equal(response.status,200);assert.equal((await response.json()).result.ok,true)
@@ -89,4 +94,4 @@ for (const v of [stable,rc,stable]) {
   assert.equal(routes.size,0);assert.equal(active.size,0)
 }
 hooks.deregister()
-console.log('Versions',versions,'host imports',[...modules].sort())
+console.log('DSH',dshVersion,'versions',versions,'host imports',[...modules].sort())

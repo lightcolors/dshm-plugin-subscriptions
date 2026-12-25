@@ -1,15 +1,17 @@
-/** Offline local RC. Run from the repo with DSH_INSTALL_DIR, a fresh compiled lib and an empty output path. */
+/** Offline local RC. From repo with DSH_INSTALL_DIR: <fresh lib> <new output dir> [version] (default rc.1). */
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { join, resolve, dirname } from 'node:path'
 
-const [libArg, outArg] = process.argv.slice(2)
+const previous = '0.11.2-local.3-rc.1'
+const [libArg, outArg, version = previous] = process.argv.slice(2)
+assert.ok([previous, '0.11.2-local.3-rc.2'].includes(version), 'Unsupported local RC')
 assert.ok(libArg && outArg && process.env.DSH_INSTALL_DIR)
 const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'))
 const tar = host('tar'), semver = host('semver'), yaml = host('yaml')
-const pkg = 'dsh-plugin-subscriptions', version = '0.11.2-local.3-rc.1', old = '0.11.2-local.2'
+const pkg = 'dsh-plugin-subscriptions', old = '0.11.2-local.2'
 const lib = resolve(libArg), out = resolve(outArg)
 assert.equal(fs.realpathSync(lib), lib)
 assert.ok(out.startsWith(resolve('.worktrees') + '/'))
@@ -44,11 +46,21 @@ const unpack = async v => {
   console.log(v, files.length, 'files', fs.statSync(file(v)).size, 'bytes', hash(file(v)))
   return {root,files,m}
 }
-const baseline = join('releases', old, name(old))
-assert.equal(hash(baseline),'423da450208cd49e8e0c93cb330cf78aef2ed80813b5a995d158072891d3bef1')
-fs.copyFileSync(baseline,file(old),fs.constants.COPYFILE_EXCL)
-assert.equal(hash(file(old)),hash(baseline))
-const stable = await unpack(old), manifest = structuredClone(stable.m)
+async function baseline(v, digest) {
+  const archive = join('releases',v,name(v))
+  assert.equal(hash(archive),digest)
+  fs.copyFileSync(archive,file(v),fs.constants.COPYFILE_EXCL)
+  assert.equal(hash(file(v)),digest)
+  return unpack(v)
+}
+const stable = await baseline(old,'423da450208cd49e8e0c93cb330cf78aef2ed80813b5a995d158072891d3bef1')
+const manifest = structuredClone(stable.m)
+const checksums = [version,old]
+if (version !== previous) {
+  assert.ok(semver.gt(version,previous))
+  await baseline(previous,'137fd8a4519093cbbaa7d992070bef839b57ddfd571295a0d27aab537b9a60b7')
+  checksums.splice(1,0,previous)
+}
 const source = read('package.json')
 for (const field of ['dependencies','peerDependencies','dsh','name','license','main','types']) assert.deepEqual(manifest[field],source[field])
 for (const [key,val] of Object.entries(source.exports)) assert.deepEqual(manifest.exports[key],val)
@@ -89,4 +101,4 @@ assert.deepEqual(rc.files,files)
 for(const f of files) assert.equal(hash(join(rc.root,f)),hash(join(dst,f)),f)
 assert.deepEqual(stable.files.filter(p=>!files.includes(p)),[])
 console.log('Added vs local.2:',files.filter(p=>!stable.files.includes(p)))
-fs.writeFileSync(join(out,'SHA256SUMS'),[version,old].map(v=>`${hash(file(v))}  ${name(v)}\n`).join(''),{flag:'wx'})
+fs.writeFileSync(join(out,'SHA256SUMS'),checksums.map(v=>`${hash(file(v))}  ${name(v)}\n`).join(''),{flag:'wx'})
