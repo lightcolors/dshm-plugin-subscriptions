@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, type Hash } from 'node:crypto'
 import type { ResponsesRequestInput, ResponsesStreamEvent } from '../translate/responses.js'
 
 export type CodexBody = Record<string, unknown> & Pick<ResponsesRequestInput, 'input'>
@@ -10,17 +10,43 @@ export interface Continuation {
   digest: string
 }
 
-function fingerprint({ input: _input, ...settings }: CodexBody, prefix: CodexBody['input']): string {
-  const hash = createHash('sha256').update(JSON.stringify(settings))
-  for (const item of prefix) hash.update('\n').update(JSON.stringify(item))
-  return hash.digest('hex')
+function startPrefix({ input: _input, ...settings }: CodexBody) {
+  return createHash('sha256').update(JSON.stringify(settings))
+}
+
+// Only the active turn owns this state. Never put a live Hash on the connection.
+interface PreparedTurn {
+  request: CodexBody
+  savedBytes: number
+  checked?: { hash: Hash; length: number }
+}
+
+export function prepareContinuation(body: CodexBody, previous?: Continuation): PreparedTurn {
+  if (!previous || body.input.length <= previous.length || 'previous_response_id' in body) {
+    return { request: body, savedBytes: 0 }
+  }
+  const hash = startPrefix(body)
+  let prefixBytes = 0
+  for (let i = 0; i < previous.length; i++) {
+    const json = JSON.stringify(body.input[i])
+    hash.update('\n').update(json)
+    // The tail is nonempty, so each removed item also removes one comma.
+    prefixBytes += Buffer.byteLength(json) + 1
+  }
+  const checked = { hash, length: previous.length }
+  // Even on a miss this is the prefix of the CURRENT body, not the old one.
+  if (hash.copy().digest('hex') !== previous.digest) return { request: body, savedBytes: 0, checked }
+  const request = { ...body, previous_response_id: previous.id, input: body.input.slice(previous.length) }
+  const idBytes = Buffer.byteLength(`,"previous_response_id":${JSON.stringify(previous.id)}`)
+  return { request, savedBytes: prefixBytes - idBytes, checked }
 }
 
 /** Match the same input shapes as toResponsesInput, not the server's output IDs. */
-export function completedPrefix(body: CodexBody, response: ResponsesStreamEvent['response']): Continuation | undefined {
+export function completedPrefix(body: CodexBody, response: ResponsesStreamEvent['response'],
+  checked?: PreparedTurn['checked']): Continuation | undefined {
   if (!response || typeof response.id !== 'string' || !response.id || response.id.length > 512
     || response.error || (response.status && response.status !== 'completed') || !Array.isArray(response.output)) return
-  const prefix = body.input.slice()
+  const output: CodexBody['input'] = []
   for (const item of response.output) {
     if (!item || (item.status && item.status !== 'completed')) return
     // Codex never replays reasoning as plaintext. It remains on this connection.
@@ -31,18 +57,15 @@ export function completedPrefix(body: CodexBody, response: ResponsesStreamEvent[
         if (part?.type !== 'output_text' || typeof part.text !== 'string') return
         content.push({ type: 'output_text', text: part.text })
       }
-      prefix.push({ type: 'message', role: 'assistant', content })
+      output.push({ type: 'message', role: 'assistant', content })
     } else if (item.type === 'function_call' && typeof item.call_id === 'string' && item.call_id
       && typeof item.name === 'string' && item.name && typeof item.arguments === 'string') {
-      prefix.push({ type: 'function_call', call_id: item.call_id, name: item.name, arguments: item.arguments })
+      output.push({ type: 'function_call', call_id: item.call_id, name: item.name, arguments: item.arguments })
     } else return // No lossless history representation; next turn must send the full body.
   }
-  if (prefix.length === body.input.length) return
-  return { id: response.id, length: prefix.length, digest: fingerprint(body, prefix) }
-}
-
-export function continuationBody(body: CodexBody, previous?: Continuation): CodexBody {
-  if (!previous || body.input.length <= previous.length
-    || fingerprint(body, body.input.slice(0, previous.length)) !== previous.digest) return body
-  return { ...body, previous_response_id: previous.id, input: body.input.slice(previous.length) }
+  if (!output.length) return
+  const hash = checked?.hash ?? startPrefix(body)
+  for (let i = checked?.length ?? 0; i < body.input.length; i++) hash.update('\n').update(JSON.stringify(body.input[i]))
+  for (const item of output) hash.update('\n').update(JSON.stringify(item))
+  return { id: response.id, length: body.input.length + output.length, digest: hash.digest('hex') }
 }

@@ -6,7 +6,7 @@ import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { subscriptionDispatcher } from '../http.js'
 import { ResponsesStreamTranslator } from '../translate/responses.js'
 import type { ResponsesStreamEvent } from '../translate/responses.js'
-import { completedPrefix, continuationBody } from './codex-continuation.js'
+import { completedPrefix, prepareContinuation } from './codex-continuation.js'
 import type { CodexBody, Continuation } from './codex-continuation.js'
 import type { CodexAttempt, CodexMetrics, CodexSocketState, SocketFallback } from './codex-metrics.js'
 import { withAbortSignal, type IdleWatchdog } from './common.js'
@@ -397,7 +397,7 @@ export class CodexSockets {
         return 'handshake'
       }
       const handshakeMs = handshake?.(true)
-      const request = continuationBody(body, lease.previous)
+      const { request, savedBytes, checked } = prepareContinuation(body, lease.previous)
       incremental = request !== body
       const miss = !this.cached ? 'disabled' : lease.previous ? 'changed' : 'cold'
       lease.previous = undefined
@@ -406,8 +406,7 @@ export class CodexSockets {
       let responseId: string | undefined
       const payload = JSON.stringify({ type: 'response.create', ...request })
       const size = Buffer.byteLength(payload)
-      attempt = this.metrics?.begin('websocket', size, incremental
-        ? Buffer.byteLength(JSON.stringify({ type: 'response.create', ...body })) : size, incremental,
+      attempt = this.metrics?.begin('websocket', size, size + savedBytes, incremental,
         { reused, ...incremental ? {} : { miss }, ...handshakeMs === undefined ? {} : { handshakeMs } })
       for await (const event of frames(socket, payload, signal, watchdog.pulse, discard, progress)) {
         signal.throwIfAborted()
@@ -438,7 +437,7 @@ export class CodexSockets {
             if (hint?.mode === 'protect') this.metrics?.event('restored')
             this.recoveries.delete(key)
             reusable = true
-            if (this.cached) lease.previous = completedPrefix(body, event.response)
+            if (this.cached) lease.previous = completedPrefix(body, event.response, checked)
           }
           yield chunk
         }
