@@ -4,16 +4,17 @@ import type { Dispatcher } from 'undici'
 import { isContextWindowExceededError, LlmError } from '@deepseek-ai/dsh-llm'
 import type { StreamChunk } from '@deepseek-ai/dsh-llm'
 import { subscriptionDispatcher } from '../http.js'
-import { ResponsesStreamTranslator, retryAfterMsFromPayload } from '../translate/responses.js'
+import { ResponsesStreamTranslator } from '../translate/responses.js'
 import type { ResponsesStreamEvent } from '../translate/responses.js'
 import { completedPrefix, continuationBody } from './codex-continuation.js'
 import type { CodexBody, Continuation } from './codex-continuation.js'
-import type { CodexAttempt, CodexMetrics } from './codex-metrics.js'
+import type { CodexAttempt, CodexMetrics, CodexSocketState } from './codex-metrics.js'
 import { withAbortSignal, type IdleWatchdog } from './common.js'
-import { codexWindowReset, waitFromReset } from './rate-limit.js'
 
 const MAX_CONNECTIONS = 8
 const KEEP_ALIVE_MS = 60_000
+const RECOVERY_WINDOW_MS = 120_000
+const PROTECTION_MS = 5 * 60_000
 const CONNECT_MS = 5_000
 const MAX_PENDING_BYTES = 8 * 1024 * 1024
 
@@ -28,6 +29,14 @@ interface Connection {
   invalidated: AbortController
   idle: NodeJS.Timeout | undefined // undefined while leased
   previous: Continuation | undefined
+}
+
+interface Recovery {
+  account: string | undefined
+  until: number
+  // A failed handshake already gets SSE in the same call. Only an ambiguous
+  // post-send disconnect needs a bypass on the following call.
+  mode: 'bypass-once' | 'watch' | 'protect'
 }
 
 function opened(socket: WebSocket, signal: AbortSignal): Promise<boolean> {
@@ -46,12 +55,7 @@ function opened(socket: WebSocket, signal: AbortSignal): Promise<boolean> {
   })
 }
 
-type SocketEvent = ResponsesStreamEvent & {
-  status?: number
-  status_code?: number
-  headers?: unknown
-  response_id?: string
-}
+type SocketEvent = ResponsesStreamEvent & { response_id?: string }
 
 function parseFrame(data: string | ArrayBuffer): SocketEvent {
   try {
@@ -73,19 +77,11 @@ function parseFrame(data: string | ArrayBuffer): SocketEvent {
   throw new LlmError('Malformed Codex WebSocket frame', 'MALFORMED_RESPONSE')
 }
 
-/** Preserve subscription cooldown semantics for HTTP-shaped socket errors. */
+/** Handle socket-specific rejections. SSE and WS share rate limit and gateway classification. */
 function checkStatus(event: SocketEvent): void {
   const http = event.status ?? event.status_code
   const error = event.error ?? event.response?.error ?? event
-  if (http === 429 || error.code === 'usage_limit_reached' || error.code === 'rate_limit_exceeded') {
-    const now = Date.now()
-    const reset = codexWindowReset(event, now)
-    const retry = retryAfterMsFromPayload(error.headers) ?? retryAfterMsFromPayload(event.headers)
-    const deadline = reset ?? (retry === undefined ? undefined : now + retry)
-    throw new LlmError('Codex WebSocket rate limited', 'RATE_LIMIT', {
-      status: 429, ...deadline === undefined ? {} : { providerRetryAfterMs: waitFromReset(deadline, now) },
-    })
-  }
+  if (error.code === 'usage_limit_reached' || error.code === 'rate_limit_exceeded') return
   if (http === 401 || http === 403) throw new LlmError('Codex WebSocket authorization failed', 'AUTH', { status: http })
   if (http === 400 && error.code !== 'context_window_exceeded'
     && !isContextWindowExceededError(`${error.code ?? ''} ${error.message ?? ''}`)) {
@@ -93,15 +89,24 @@ function checkStatus(event: SocketEvent): void {
   }
 }
 
+interface FrameProgress { frames: number; closeCode?: number }
+
 /** Install all listeners before sending. Keep already queued events on a clean close. */
-async function* frames(socket: WebSocket, payload: string, signal: AbortSignal, pulse: () => void, discard: () => void) {
+async function* frames(socket: WebSocket, payload: string, signal: AbortSignal, pulse: () => void, discard: () => void,
+  progress: FrameProgress) {
   let ended = false
   let pending = 0
+  let transportError = false
   const size = (data: string | ArrayBuffer) => 64 + (typeof data === 'string' ? data.length * 2 : data.byteLength)
   const queue = new ReadableStream<string | ArrayBuffer>({
     start(controller) {
       const end = () => { if (!ended) { ended = true; controller.close() } }
-      socket.onclose = socket.onerror = end
+      // Never log a peer's close reason or error text: either can contain input.
+      socket.onerror = () => { transportError = true; end() }
+      socket.onclose = event => {
+        if (Number.isInteger(event?.code)) progress.closeCode = event.code
+        end()
+      }
       socket.onmessage = ({ data }) => {
         if (ended) return
         if ((typeof data !== 'string' && !(data instanceof ArrayBuffer)) || size(data) > (controller.desiredSize ?? 0)) {
@@ -124,8 +129,13 @@ async function* frames(socket: WebSocket, payload: string, signal: AbortSignal, 
     while (true) {
       const { value, done } = await reader.read()
       signal.throwIfAborted()
-      if (done) throw new LlmError('Codex WebSocket closed before response.completed', 'STREAM_CLOSED')
+      if (done) {
+        const cause = transportError ? 'socket error' : 'socket close'
+        const code = progress.closeCode === undefined ? '' : `, close=${progress.closeCode}`
+        throw new LlmError(`Codex WebSocket closed before response.completed (${cause}${code}, frames=${progress.frames})`, 'STREAM_CLOSED')
+      }
       pending--
+      progress.frames++
       yield parseFrame(value)
     }
   } finally {
@@ -139,6 +149,8 @@ async function* frames(socket: WebSocket, payload: string, signal: AbortSignal, 
 /** One owner per adapter. A live turn never shares its socket with another reader. */
 export class CodexSockets {
   private readonly connections = new Map<string, Connection>()
+  /** A send with uncertain outcome is never replayed. Only a subsequent call may use this hint. */
+  private readonly recoveries = new Map<string, Recovery>()
   private readonly turns = new Map<AbortController, string | undefined>()
   private disposed = false
 
@@ -163,14 +175,27 @@ export class CodexSockets {
     if (this.connections.get(key) !== entry) return
     this.connections.delete(key)
     clearTimeout(entry.idle)
+    entry.idle = undefined
     entry.previous = undefined
     entry.invalidated.abort(new LlmError('Codex connection invalidated', 'ABORTED'))
     entry.socket.onmessage = entry.socket.onclose = entry.socket.onerror = null
     try { entry.socket.close() } catch { /* already closed */ }
   }
 
+  private release(key: string, entry: Connection): void {
+    // Evict by last release, not by creation: a hot long-lived session may
+    // have been the first socket opened. Do not retain the turn's callbacks.
+    this.connections.delete(key)
+    this.connections.set(key, entry)
+    const discard = () => this.drop(key, entry)
+    entry.socket.onmessage = entry.socket.onclose = entry.socket.onerror = discard
+    entry.idle = setTimeout(discard, KEEP_ALIVE_MS)
+    entry.idle.unref()
+  }
+
   clear(account?: string, cause?: 'expired'): void {
     const matches = (owner?: string) => account === undefined || owner === undefined || owner === account
+    for (const [key, hint] of this.recoveries) if (matches(hint.account)) this.recoveries.delete(key)
     for (const [controller, owner] of this.turns) {
       if (matches(owner)) {
         this.turns.delete(controller)
@@ -189,6 +214,40 @@ export class CodexSockets {
     this.clear()
   }
 
+  /** Read-only: neither disclose route keys nor consume a bypass or expired probe. */
+  state(): CodexSocketState {
+    const now = Date.now()
+    const state: CodexSocketState = { openSockets: 0, protectedRoutes: 0, bypassRoutes: 0 }
+    for (const { socket } of this.connections.values()) {
+      if (socket.readyState === WebSocket.OPEN) state.openSockets++
+    }
+    for (const { mode, until } of this.recoveries.values()) {
+      if (until <= now) continue
+      if (mode === 'protect') {
+        state.protectedRoutes++
+        state.protectUntil = Math.min(state.protectUntil ?? until, until)
+      } else if (mode === 'bypass-once') state.bypassRoutes++
+    }
+    return state
+  }
+
+  private recordFailure(key: string, account: string | undefined, sent: boolean): void {
+    const now = Date.now()
+    const prior = this.recoveries.get(key)
+    // An expired protection window allows a single real WS probe (the lease
+    // already excludes concurrent readers). Another failure restarts protection.
+    const protect = prior !== undefined && (prior.mode === 'protect' || prior.until > now)
+    this.recoveries.delete(key)
+    if (this.recoveries.size >= MAX_CONNECTIONS) this.recoveries.delete(this.recoveries.keys().next().value!)
+    this.recoveries.set(key, {
+      account,
+      until: now + (protect ? PROTECTION_MS : RECOVERY_WINDOW_MS),
+      mode: protect ? 'protect' : sent ? 'bypass-once' : 'watch',
+    })
+    if (!sent) this.metrics?.event('handshake')
+    if (protect) this.metrics?.event('protect')
+  }
+
   /** False permits the adapter to send the full request over SSE. Never fall
    * back after send unless the server explicitly rejected a stale prefix. */
   async *stream(url: string, account: string | undefined, headers: Record<string, string>,
@@ -197,19 +256,44 @@ export class CodexSockets {
     watchdog.signal.throwIfAborted()
     if (this.disposed) throw new LlmError('Codex adapter disposed', 'ABORTED')
     const key = JSON.stringify([account, headers['session-id'], body.prompt_cache_key, body.model, url])
+    const now = Date.now()
+    // Retain an expired breaker for a bounded probe window, not indefinitely
+    // across a long inactive session. No timers or background requests.
+    for (const [id, state] of this.recoveries) {
+      if (now >= state.until + (state.mode === 'protect' ? RECOVERY_WINDOW_MS : 0)) this.recoveries.delete(id)
+    }
+    const hint = this.recoveries.get(key)
+    if (hint && now < hint.until) {
+      if (hint.mode === 'protect') {
+        this.metrics?.event('protected')
+        return false
+      }
+      if (hint.mode === 'bypass-once') {
+        hint.mode = 'watch'
+        this.metrics?.event('bypass')
+        return false
+      }
+    }
     const identity = createHash('sha256').update(JSON.stringify(headers)).digest('hex')
     let entry = this.connections.get(key)
     if (entry) {
-      if (!entry.idle) return false // concurrent generation: independent full SSE request
+      if (!entry.idle) {
+        this.metrics?.event('busy')
+        return false // concurrent generation: independent full SSE request
+      }
       if (entry.identity !== identity || entry.dispatcher !== dispatcher || entry.socket.readyState !== WebSocket.OPEN) {
         this.drop(key, entry)
         entry = undefined
       }
     }
+    const reused = entry !== undefined
     if (!entry) {
       if (this.connections.size >= MAX_CONNECTIONS) {
         const free = [...this.connections].find(([, connection]) => connection.idle)
-        if (!free) return false
+        if (!free) {
+          this.metrics?.event('busy')
+          return false
+        }
         this.drop(...free)
       }
       let socket: WebSocket
@@ -217,7 +301,11 @@ export class CodexSockets {
         socket = this.open(url.replace(/^https:/, 'wss:'), {
           ...headers, 'OpenAI-Beta': 'responses_websockets=2026-02-06', 'x-client-request-id': headers['session-id'],
         }, dispatcher)
-      } catch { return false }
+      } catch {
+        watchdog.signal.throwIfAborted()
+        this.recordFailure(key, account, false)
+        return false
+      }
       socket.binaryType = 'arraybuffer'
       entry = { socket, account, dispatcher, identity, invalidated: new AbortController(), idle: undefined, previous: undefined }
       this.connections.set(key, entry)
@@ -227,25 +315,38 @@ export class CodexSockets {
     clearTimeout(lease.idle)
     lease.idle = undefined
     const signal = AbortSignal.any([watchdog.signal, lease.invalidated.signal])
-    // A suspended consumer may never resume its iterator after cancellation.
     const discard = () => this.drop(key, lease)
-    watchdog.signal.addEventListener('abort', discard, { once: true })
     let reusable = false
+    let output = false
+    let incremental = false
+    const progress: FrameProgress = { frames: 0 }
     let attempt: CodexAttempt | undefined
+    // A suspended consumer may never resume its iterator after cancellation.
+    // end() is idempotent, including a late return() or an already yielded finish.
+    const abort = () => {
+      attempt?.end(reusable)
+      discard()
+    }
+    watchdog.signal.addEventListener('abort', abort, { once: true })
     try {
       const ready = await opened(socket, signal)
       signal.throwIfAborted()
-      if (!ready || socket.readyState !== WebSocket.OPEN) return false
+      if (!ready || socket.readyState !== WebSocket.OPEN) {
+        this.recordFailure(key, account, false)
+        return false
+      }
       const request = continuationBody(body, lease.previous)
+      incremental = request !== body
+      const miss = !this.cached ? 'disabled' : lease.previous ? 'changed' : 'cold'
       lease.previous = undefined
       const translator = new ResponsesStreamTranslator()
       let first = true
       let responseId: string | undefined
       const payload = JSON.stringify({ type: 'response.create', ...request })
       const size = Buffer.byteLength(payload)
-      attempt = this.metrics?.begin('websocket', size, request === body ? size
-        : Buffer.byteLength(JSON.stringify({ type: 'response.create', ...body })), request !== body)
-      for await (const event of frames(socket, payload, signal, watchdog.pulse, discard)) {
+      attempt = this.metrics?.begin('websocket', size, incremental
+        ? Buffer.byteLength(JSON.stringify({ type: 'response.create', ...body })) : size, incremental, incremental ? { reused } : { reused, miss })
+      for await (const event of frames(socket, payload, signal, watchdog.pulse, discard, progress)) {
         signal.throwIfAborted()
         const id = event.response?.id ?? event.response_id
         if (id !== undefined) {
@@ -255,16 +356,22 @@ export class CodexSockets {
           responseId = id
         }
         if (event.type === 'error' || event.type === 'response.failed') {
-          if (first && request !== body
-            && (event.error?.code ?? event.response?.error?.code ?? event.code) === 'previous_response_not_found') return false
+          if (first && incremental
+            && (event.error?.code ?? event.response?.error?.code ?? event.code) === 'previous_response_not_found') {
+            this.metrics?.event('stale')
+            return false
+          }
           checkStatus(event)
         }
         first = false
         const chunks = translator.push(event)
         for (const chunk of chunks) {
           signal.throwIfAborted()
+          if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta') output = true
           if (chunk.type === 'usage') attempt?.usage(chunk.usage)
           if (chunk.type === 'finish' && chunk.reason.kind !== 'error') {
+            if (hint?.mode === 'protect') this.metrics?.event('restored')
+            this.recoveries.delete(key)
             reusable = true
             if (this.cached) lease.previous = completedPrefix(body, event.response)
           }
@@ -273,13 +380,20 @@ export class CodexSockets {
         if (translator.terminated) return true
       }
       throw new LlmError('Incomplete Codex WebSocket response', 'STREAM_CLOSED')
+    } catch (error) {
+      // A user stop, idle timeout or logout must not poison the next turn.
+      if (error instanceof LlmError && error.code === 'STREAM_CLOSED' && !watchdog.signal.aborted && !this.disposed) {
+        this.metrics?.event('closed', { ...progress, partial: output })
+        this.recordFailure(key, account, true)
+        throw new LlmError(`${error.message}; ${incremental ? 'incremental' : 'full'}, ${output ? 'partial output' : 'no output'}. `
+          + 'Not replayed; check prior actions before retrying.', 'STREAM_CLOSED')
+      }
+      throw error
     } finally {
       attempt?.end(reusable)
-      watchdog.signal.removeEventListener('abort', discard)
+      watchdog.signal.removeEventListener('abort', abort)
       if (reusable && !signal.aborted && socket.readyState === WebSocket.OPEN) {
-        socket.onmessage = socket.onclose = socket.onerror = discard
-        lease.idle = setTimeout(discard, KEEP_ALIVE_MS)
-        lease.idle.unref()
+        this.release(key, lease)
       } else this.drop(key, lease)
     }
   }

@@ -7,6 +7,7 @@ import { AccountTokenManager } from '../src/providers/accounts.js'
 import { CODEX_API_URL, CodexAdapter } from '../src/providers/codex.js'
 import { CodexMetrics } from '../src/providers/codex-metrics.js'
 import { classifyPoolFailure } from '../src/providers/pool-health.js'
+import { resolveImages } from '../src/translate/resolved.js'
 import { isolatedProxyHome } from './isolated-proxy-home.js'
 import './keep-alive.js'
 
@@ -52,9 +53,13 @@ async function fixture(t: TestContext, enabled = true, revoked = false) {
   })
   const metrics = new CodexMetrics()
   const warnings: string[] = []
+  const reads: unknown[] = []
   const adapter = new CodexAdapter({ tokens, models: [{ id: 'text-only', inputModalities: ['text'] }], discovery: false, streamIdleTimeoutMs: 5000,
     nativeCompact: enabled, metrics, transport: 'websocket-cached', onWarn: value => warnings.push(value),
-    resolveAttachments: () => ({ readImage: async () => ({ ref: imageRef, data: Uint8Array.of(104, 105) }) }) as never,
+    resolveAttachments: () => ({ readImage: async (ref: unknown) => {
+      reads.push(ref)
+      return { ref: imageRef, data: Uint8Array.of(0, 104, 105, 0).subarray(1, 3) }
+    } }) as never,
     openSocket() { throw new Error('unexpected socket') } })
   t.after(() => adapter.dispose())
   const calls: { url: string; headers: Headers; json: string; signal: AbortSignal }[] = []
@@ -72,8 +77,64 @@ async function fixture(t: TestContext, enabled = true, revoked = false) {
     for await (const chunk of adapter.streamAccount(options, 'a')) chunks.push(chunk)
     return chunks
   }
-  return { adapter, run, calls, replies, metrics, warnings, refresh }
+  return { adapter, run, calls, replies, metrics, warnings, refresh, reads }
 }
+
+test('Repeated attachments resolve once per Codex request, including a large tool result and native fallback', async t => {
+  const { run, calls, replies, reads } = await fixture(t)
+  const image = () => ({ type: 'image', attachment: { ...imageRef } }) as never
+  const value = 'BEGIN\n' + 'x'.repeat(1024 * 1024) + '\n尾部✅'
+  const messages = [
+    { ...user('photo'), content: [text('photo'), image()] }, request.messages[1],
+    { ...request.messages[2], content: [text(value), ...Array.from({ length: 15 }, image)] }, request.messages[3],
+  ]
+  const before = structuredClone(messages)
+  replies.push(() => new Response(null, { status: 404 }), sse, native, sse)
+  for (let i = 1; i <= 2; i++) {
+    await run({ ...request, messages })
+    assert.equal(reads.length, i)
+    assert.deepEqual(messages, before)
+  }
+  for (const { json } of calls.slice(0, 3)) {
+    const input: { type: string; output?: string }[] = JSON.parse(json).input
+    const outputs = input.filter(item => item.type === 'function_call_output')
+    assert.equal(outputs.length, 1)
+    assert.ok(outputs[0].output?.startsWith(value))
+    assert.equal(json.match(/data:image\/png;base64,aGk=/g)?.length, 16)
+    assert.equal(json.match(/Image reference \(for image_generate/g)?.length, 16)
+  }
+  assert.doesNotMatch(calls[3].json, /input_image|BEGIN|尾部/)
+})
+
+test('Image projections share exact refs only, keep role-specific hints and retry a failed read in a new request', async () => {
+  const image = (width = 8) => ({ type: 'image', attachment: { ...imageRef, width } }) as never
+  const messages: GenerateOptions['messages'] = [
+    { role: 'user', content: [image(), image(4)] },
+    { ...request.messages[1], content: [image(), text('keep this index')] },
+  ]
+  let projections = 0, reads = 0
+  const store = {
+    readImageRequest: async (ref: typeof imageRef) => {
+      projections++
+      return { attachment: ref, mediaType: 'image/jpeg', data: Uint8Array.of(ref.width) }
+    },
+    readImage: async (ref: typeof imageRef) => {
+      if (++reads === 1) throw new Error('temporary failure')
+      return { ref, data: Uint8Array.of(ref.width) }
+    },
+  } as never
+  const [userResult, assistant] = await resolveImages(messages, store, undefined, { maxEdge: 2, maxBytes: 100 })
+  assert.equal(projections, 2)
+  assert.equal(reads, 0)
+  assert.equal(userResult.content.length, 4)
+  assert.deepEqual(assistant.content, [{ type: 'image', mediaType: 'image/jpeg', dataBase64: 'CA==' }, text('keep this index')])
+  assert.notDeepEqual(userResult.content[0], userResult.content[2])
+  const repeated = [{ role: 'user' as const, content: [image(), image()] }]
+  await assert.rejects(resolveImages(repeated, store), /temporary failure/)
+  assert.equal(reads, 1)
+  await resolveImages(repeated, store)
+  assert.equal(reads, 2)
+})
 
 test('Codex native compact defaults off and preserves the existing SSE summary request', async t => {
   assert.equal(Config({}).codexNativeCompact, false)
@@ -239,7 +300,7 @@ test('Codex Compact never hides throttling, server failures or authorization err
 })
 
 test('Compact transport failures permit only one ordinary summary; summary disconnects are not replayed', async t => {
-  const { run, calls, replies, warnings, metrics } = await fixture(t)
+  const { run, calls, replies, warnings, metrics, adapter } = await fixture(t)
   const disconnect = () => { throw new TypeError('private data') }
   const broken = () => new Response(new ReadableStream({ start(c) { c.error(new Error('private data')) } }))
   replies.push(disconnect, sse, broken, sse, native, disconnect, disconnect, disconnect)
@@ -253,6 +314,12 @@ test('Compact transport failures permit only one ordinary summary; summary disco
   assert.equal(calls.length, 8)
   assert.equal(metrics.snapshot().compactFallbacks, 3)
   assert.equal(metrics.snapshot().failed, 5)
+  const diag = adapter.diagnostics()!
+  assert.equal(diag.compactEnabled, true)
+  assert.equal(diag.last?.kind, 'sse')
+  assert.equal(diag.recent.filter(e => e.kind === 'compactFallback').length, 3)
+  assert.equal(diag.recent.filter(e => e.code === 'TRANSPORT').length, 2)
+  assert.doesNotMatch(JSON.stringify(diag), /private data|opaque-fixture|a@example.invalid|fake/)
   assert.match(warnings[0], /TRANSPORT: send/)
   assert.match(warnings[1], /TRANSPORT: read/)
   assert.doesNotMatch(warnings.join(''), /private data|opaque-fixture/)
