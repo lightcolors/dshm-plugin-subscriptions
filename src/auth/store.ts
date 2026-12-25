@@ -632,7 +632,7 @@ export async function saveAccountSession<K extends ProviderId>(
     if (expected !== undefined) {
       const current = entry?.accounts[account] as StoredSession | undefined
       if (current?.accessToken !== expected.accessToken || current.refreshToken !== expected.refreshToken) {
-        throw new LlmError('Google AI Ultra sign-in changed during token refresh. Retry with the current account.', 'MISSING_CREDENTIAL')
+        throw new LlmError(`${provider} sign-in changed during token refresh. Retry with the current account.`, 'MISSING_CREDENTIAL')
       }
     }
     ;(store as Record<string, unknown>)[provider] = {
