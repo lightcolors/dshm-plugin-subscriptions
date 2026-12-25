@@ -1,5 +1,6 @@
 import { LlmError } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, type CompatibleMessage } from '../compat.js'
 import type { TranslatableBlock, TranslatableMessage } from './resolved.js'
 import type { ResponsesRequestInput } from './responses.js'
 
@@ -32,29 +33,75 @@ export function describeCall(block: Extract<TranslatableBlock, { type: 'tool-cal
  * the next assistant turn: never let a later model's reused id answer it.
  * Keep the first matching result (including images and error flag), group
  * results before spliced context and mark missing outcomes as unknown.
- * Never edit assistant content: replay metadata is indexed by block.
+ * Never move assistant blocks: replay metadata is indexed by block. Before
+ * image resolution this also prevents reading attachments on discarded results.
  */
+export function projectToolHistory(messages: readonly CompatibleMessage[]): CompatibleMessage[]
+export function projectToolHistory(messages: readonly TranslatableMessage[]): TranslatableMessage[]
 export function projectToolHistory(messages: readonly TranslatableMessage[]): TranslatableMessage[] {
   const out: TranslatableMessage[] = []
-  const pending = new Set<string>()
+  const reserved = new Set<string>()
+  for (const message of messages) {
+    if (message.role !== 'assistant') continue
+    for (const block of message.content) if (block.type === 'tool-call') reserved.add(block.id)
+  }
+  const seen = new Set<string>()
+  let sequence = 0
+  const pending = new Map<string, string>()
   const deferred: TranslatableMessage[] = []
+  const unknown = (toolCallId: string): void => {
+    out.push({ role: 'tool', toolCallId, isError: true, content: [{ type: 'text', text: UNKNOWN_TOOL_OUTCOME }] })
+  }
   const flush = (): void => {
-    for (const toolCallId of pending) {
-      out.push({ role: 'tool', toolCallId, isError: true, content: [{ type: 'text', text: UNKNOWN_TOOL_OUTCOME }] })
-    }
+    for (const id of pending.values()) unknown(id)
     pending.clear()
     for (const message of deferred) out.push(message)
     deferred.length = 0
   }
   const answer = (message: TranslatableMessage): void => {
     const id = toolMessageCallId(message)
-    if (pending.delete(id)) out.push(message)
+    const actual = pending.get(id)
+    if (actual === undefined) return
+    pending.delete(id)
+    if (id === actual) out.push(message)
+    else {
+      const { tool_call_id: _legacy, ...rest } = message
+      out.push({ ...rest, toolCallId: actual,
+        ...message.source?.kind === 'tool' ? { source: { ...message.source, callId: ToolCallId(actual) } } : {},
+      })
+    }
   }
   for (const message of messages) {
     if (message.role === 'assistant') {
       flush()
-      out.push(message)
-      for (const block of message.content) if (block.type === 'tool-call') pending.add(block.id)
+      const ambiguous = new Set<string>()
+      let changed = false
+      const content = message.content.map(block => {
+        if (block.type !== 'tool-call') return block
+        const id = block.id
+        if (pending.has(id)) ambiguous.add(id)
+        if (!seen.has(id)) {
+          seen.add(id)
+          pending.set(id, id)
+          return block
+        }
+        let alias: string
+        do { alias = `call_imported_${++sequence}` } while (reserved.has(alias))
+        pending.set(id, alias)
+        changed = true
+        return { ...block, id: ToolCallId(alias) }
+      })
+      out.push(changed ? { ...message, content } : message)
+      // Parallel operations sharing an id cannot be identified by arrival order.
+      if (ambiguous.size) {
+        for (const [index, block] of message.content.entries()) {
+          const projected = content[index]
+          if (block.type === 'tool-call' && ambiguous.has(block.id) && projected.type === 'tool-call') {
+            pending.delete(block.id)
+            unknown(projected.id)
+          }
+        }
+      }
     } else if (message.role === 'tool') {
       answer(message)
     } else if (message.role === 'user' && message.content.some(block => block.type === 'tool-result')) {

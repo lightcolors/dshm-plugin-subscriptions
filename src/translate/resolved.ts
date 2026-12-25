@@ -305,6 +305,21 @@ export async function resolveImages(
     const stored = await attachments.readImage(ref, signal)
     return { data: stored.data, mediaType: stored.ref.mediaType, ref: stored.ref }
   }
+  // Share only the read/projection and encoded string within this request.
+  // Match the whole serialized reference, not just the id: metadata can affect
+  // validation, resizing and the editing hint. Each occurrence keeps its role.
+  const encoded = new Map<string, Promise<{ dataBase64: string; mediaType: string; ref: ImageAttachmentRef }>>()
+  const encodeOnce = (attachment: ImageAttachmentRef) => {
+    const key = JSON.stringify(attachment)
+    let pending = encoded.get(key)
+    if (!pending) {
+      pending = readForRequest(attachment).then(({ data, mediaType, ref }) => ({
+        dataBase64: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'), mediaType, ref,
+      }))
+      encoded.set(key, pending)
+    }
+    return pending
+  }
   const resolveBlock = async (block: ContentBlock, assistant = false): Promise<TranslatableBlock[]> => {
     if (block.type === 'tool-result') {
       return [{ ...block, content: (await Promise.all(block.content.map(part => resolveBlock(part)))).flat() }]
@@ -322,13 +337,9 @@ export async function resolveImages(
       return [{ type: 'text', text: format?.(block.attachment, offloadedImageAccess(attachments, mapHostPath, block.attachment))
         ?? `[image omitted to fit request image limits; ${block.attachment.attachmentId}]` }]
     }
-    const { data, mediaType: sentType, ref } = await readForRequest(block.attachment)
+    const { dataBase64, mediaType: sentType, ref } = await encodeOnce(block.attachment)
     const { attachmentId, mediaType, bytes, width, height, name } = ref
-    const image: ResolvedImagePart = {
-      type: 'image',
-      mediaType: sentType,
-      dataBase64: Buffer.from(data).toString('base64'),
-    }
+    const image: ResolvedImagePart = { type: 'image', mediaType: sentType, dataBase64 }
     // Assistant replay metadata is indexed by content block. Adding a helper
     // text block here would shift every later thought signature onto the wrong
     // block. User/tool image references still carry the editing-tool hint.

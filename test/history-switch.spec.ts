@@ -271,7 +271,7 @@ test('Copilot Responses: cache hits require both original provider and model eve
   await isolatedProxyHome(t)
   const adapter = new CopilotAdapter({
     models: [{ id: 'gpt-5.6-sol', wire: 'responses' }], discovery: false, streamIdleTimeoutMs: 5000,
-    tokens: { session: async () => ({ accessToken: 'fixture', refreshToken: 'fixture' }) } as never,
+    tokens: { defaultAccount: async () => 'test', session: async () => ({ accessToken: 'fixture', refreshToken: 'fixture' }) } as never,
     fetchFn: async () => new Response('["1.2.3"]'),
   })
   const inputs: Record<string, unknown>[][] = []
