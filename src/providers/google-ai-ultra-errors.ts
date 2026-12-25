@@ -171,8 +171,12 @@ export function classifyGoogleAiUltraError(
     return terminal('invalid_argument', invalidArgumentMessage(detail('BadRequest'), message))
   }
   if (status === 404) return terminal('not_found', 'Google AI Ultra endpoint or model not found (HTTP 404). Check the base URL and model ID.')
-  if (status === 503 || status === 504) {
-    return { kind: 'transient', status, code: status === 503 ? 'SERVER' : 'TIMEOUT', message: `Google AI Ultra is temporarily unavailable (HTTP ${status}).`, retryable: true }
+  if (status === 502 || status === 503 || status === 504) {
+    return {
+      kind: 'transient', status, code: status === 504 ? 'TIMEOUT' : 'SERVER',
+      message: `Google AI Ultra is temporarily unavailable (HTTP ${status}).`, retryable: true,
+      ...wait === undefined ? {} : { waitSeconds: wait },
+    }
   }
   // Upstream text can echo credentials or user content. Surface controlled copy only.
   return terminal('other', `Google AI Ultra request failed (HTTP ${status}).`)
@@ -193,6 +197,12 @@ export class GoogleAllowanceCooldowns {
       const until = now + decision.waitSeconds * 1000
       this.until.set(account, Math.max(until, this.until.get(account) ?? 0))
     }
+  }
+
+  /** Unlike active(), a diagnostics read never prunes or rounds the deadline. */
+  blockedUntil(account: string, now = Date.now()): number | undefined {
+    const until = this.until.get(account)
+    return until !== undefined && until > now ? until : undefined
   }
 
   active(account: string, now = Date.now()): GoogleErrorDecision | undefined {
