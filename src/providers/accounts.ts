@@ -246,11 +246,13 @@ export class AccountTokenManager<S extends TimedSession> {
             // aliases, so callbacks must not keep relying on the old key.
             // Retain the manager itself to preserve its in-flight refresh.
             this.managers.delete(boundAccount)
-            if (this.managers.has(canonical)) {
+            const owner = this.managers.get(canonical)
+            if (owner !== undefined) {
               // Another caller already bound the canonical key. Preserve its
-              // lock and serve our grant only if it still owns the login.
+              // lock; even a matching read may predate invalidation during I/O.
               const current = await io.get(canonical)
-              if (!current || current.accessToken !== session.accessToken || current.refreshToken !== session.refreshToken) {
+              if (this.managers.get(canonical) !== owner || !current
+                || current.accessToken !== session.accessToken || current.refreshToken !== session.refreshToken) {
                 throw this.missingCredential()
               }
               return
