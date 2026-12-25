@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { CodexDiagnostics, CodexEvent, CodexEventKind, CodexMetricsSnapshot, PlainReason, SseReason } from '../providers/codex-metrics.js'
+import type { CodexDiagnostics, CodexEvent, CodexEventKind, CodexMetricsSnapshot, CompactReason, CompactStats, PlainReason, SseReason } from '../providers/codex-metrics.js'
 import type { TimingGroup, TimingSnapshot, TimingSummary } from '../providers/codex-timing.js'
 import type { SubscriptionsKey } from './locales.js'
 import { ProviderRefreshButton } from './ProviderRefreshButton.js'
@@ -183,8 +183,37 @@ function TransportSnapshot({ data, t }: { data: CodexDiagnostics; t: Props['t'] 
 
 function share(part: number, total: number) {
   if (!(total > 0) || !Number.isFinite(part)) return '—'
-  if (part < 0) return `${(part / total * 100).toFixed(1)}%`
+  if (part < 0) return -part / total < 0.001 ? '>−0.1%' : `${(part / total * 100).toFixed(1)}%`
   return formatPercent(part / total)
+}
+
+const fallbackLabels: Record<CompactReason, SubscriptionsKey> = {
+  invalid: 'codexCompactInvalid', preflightHttp: 'codexCompactPreflightHttp', send: 'codexCompactSend',
+  read: 'codexCompactRead', summaryHttp: 'codexCompactSummaryHttp', unknown: 'codexStatsOther',
+}
+
+function CompactBreakdown({ data, enabled, t }: { data: CompactStats; enabled: boolean; t: Props['t'] }) {
+  const reasons = reasonRows(fallbackLabels, data.reasons)
+  const saved = data.fullBytes - data.compactedBytes
+  return <details style={{ marginTop: 12 }}>
+    <summary style={{ cursor: 'pointer', fontWeight: 600 }}>{t('codexCompactTitle')}</summary>
+    {!data.started ? <div style={secondary}>{t(enabled ? 'codexCompactEmpty' : 'codexCompactOff')}</div> : <>
+      <StatsGroup title="codexCompactFlows" t={t} rows={[
+        ['codexCompactStarted', data.started], ['codexCompactPending', data.pending],
+        ['codexCompactNative', data.nativeFinished], ['codexCompactFallback', data.fallbackFinished],
+        ['codexCompactUnfinished', data.unfinished],
+      ]} />
+      <div style={secondary}>{t('codexCompactHint')}</div>
+      {reasons.length > 0 && <StatsGroup title="codexCompactReasons" t={t} rows={reasons} />}
+      {data.nativeFinished > 0 && <>
+        <StatsGroup title="codexCompactComparison" t={t} rows={[
+          ['codexCompactOriginal', data.fullBytes], ['codexCompactActual', data.compactedBytes],
+          ['codexCompactReduction', share(saved, data.fullBytes)],
+        ]} />
+        <div style={secondary}>{t('codexCompactBytesHint')}</div>
+      </>}
+    </>}
+  </details>
 }
 
 export function CodexStatsValues({ snapshot: s, t }: { snapshot: CodexMetricsSnapshot; t: Props['t'] }) {
@@ -213,7 +242,9 @@ export function CodexStatsValues({ snapshot: s, t }: { snapshot: CodexMetricsSna
   return <div style={{ fontSize: 12, lineHeight: '18px', overflowWrap: 'anywhere' }}>
     {d && <TransportSnapshot data={d} t={t} />}
     {d?.timing && <TimingBreakdown timing={d.timing} t={t} />}
+    {d?.compaction && <CompactBreakdown data={d.compaction} enabled={d.compactEnabled} t={t} />}
     <StatsGroup title="codexStatsAttempts" rows={attempts} t={t} />
+    {s.compact > 0 && !d?.compaction && <div style={secondary}>{t('codexCompactMissing')}</div>}
     {sseRows.length > 0 && <>
       <StatsGroup title="codexStatsSseReasons" rows={sseRows} t={t} />
       <div style={secondary}>{t('codexStatsSseHint')}</div>

@@ -7,12 +7,17 @@ import type { IdleWatchdog } from './common.js'
 
 /** Codex V2 uses the normal Responses stream. Replace only the host's final
  * summary directive with a trigger; never mutate the full fallback input. */
-export function compactRequest(body: CodexBody, directive: string): string | undefined {
+export function compactRequest(body: CodexBody, directive: string) {
   const last = body.input.at(-1)
   if (!directive.trim() || body.input.length < 2 || last?.type !== 'message' || last.role !== 'user'
     || !Array.isArray(last.content) || last.content.length !== 1
     || last.content[0]?.type !== 'input_text' || last.content[0]?.text !== directive) return
-  return JSON.stringify({ ...body, input: [...body.input.slice(0, -1), { type: 'compaction_trigger' }] })
+  const trigger = { type: 'compaction_trigger' }
+  const json = JSON.stringify({ ...body, input: [...body.input.slice(0, -1), trigger] })
+  // Only the final item differs. Avoid serializing the entire long history again for diagnostics.
+  const bytes = Buffer.byteLength(json)
+  const fullBytes = bytes - Buffer.byteLength(JSON.stringify(trigger)) + Buffer.byteLength(JSON.stringify(last))
+  return { json, bytes, fullBytes }
 }
 
 /** Invalid or unexpected output is never interpreted as a checkpoint. In

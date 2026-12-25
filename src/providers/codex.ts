@@ -62,7 +62,7 @@ import { CodexSockets } from './codex-websocket.js'
 import type { CodexTransport, OpenCodexSocket } from './codex-websocket.js'
 import type { CodexBody } from './codex-continuation.js'
 import { compactRequest, readCompact, summaryUsage } from './codex-compact.js'
-import type { CodexAttempt, CodexMetrics, PlainReason, SseReason } from './codex-metrics.js'
+import type { CodexAttempt, CodexMetrics, CompactFlow, CompactReason, PlainReason, SseReason } from './codex-metrics.js'
 import {
   DEFAULT_RATE_LIMIT_WAIT,
   DEFAULT_RETRY,
@@ -816,7 +816,7 @@ async function compressCodexRequest(json: string, bytes: number): Promise<Uint8A
 
 /** Deliberately retain only the failing stage, not the private request or response. */
 class CompactTransportError extends Error {
-  constructor(stage: 'send' | 'read') { super(stage) }
+  constructor(readonly stage: 'send' | 'read') { super(stage) }
 }
 
 function compactFailure(error: unknown, stage: 'send' | 'read', signal: AbortSignal): never {
@@ -1135,9 +1135,11 @@ export class CodexAdapter extends LlmAdapter {
     const turn = this.sockets.beginTurn(account, options.signal)
     const watchdog = idleWatchdog(turn.signal, this.options.streamIdleTimeoutMs)
     let attempt: CodexAttempt | undefined
+    let compaction: CompactFlow | undefined
     const abortTurn = () => {
       // A paused SSE reader may never enter finally. The socket path owns its own attempt.
       attempt?.end(false)
+      compaction?.end(false)
       turn.stop()
     }
     watchdog.signal.addEventListener('abort', abortTurn, { once: true })
@@ -1194,9 +1196,8 @@ export class CodexAdapter extends LlmAdapter {
         signal.throwIfAborted()
       }
       let refreshed = false
-      const post = async (kind: 'sse' | 'compact', json: string) => {
+      const post = async (kind: 'sse' | 'compact', json: string, baseline = Buffer.byteLength(json)) => {
         signal.throwIfAborted()
-        const baseline = Buffer.byteLength(json)
         const send = (encoding: Uint8Array<ArrayBuffer> | PlainReason) => {
           signal.throwIfAborted()
           const compressed = typeof encoding === 'string' ? undefined : encoding
@@ -1247,17 +1248,18 @@ export class CodexAdapter extends LlmAdapter {
       })
       let summary = body
       let extra: TokenUsage | undefined
-      const fallback = (reason: string) => {
+      const fallback = (code: CompactReason, reason: string, status?: number) => {
         signal.throwIfAborted()
-        this.options.metrics?.compactFallback()
+        compaction?.fallback(code, status)
         try { this.options.onWarn?.(`Codex Compact unavailable (${reason}); using the original checkpoint request`) }
         catch { /* a diagnostic sink must not prevent the ordinary summary */ }
       }
       const compact = directive && compactRequest(body, directive)
       if (compact) {
         privateInput = true
+        compaction = this.options.metrics?.beginCompaction(compact.fullBytes)
         try {
-          const result = await post('compact', compact)
+          const result = await post('compact', compact.json, compact.bytes)
           if (result.ok) {
             const parsed = await readCompact(result, body, watchdog)
               .catch((error: unknown) => compactFailure(error, 'read', signal))
@@ -1266,23 +1268,25 @@ export class CodexAdapter extends LlmAdapter {
             if (extra) attempt?.usage(extra)
             if (parsed?.input) summary = { ...body, input: parsed.input }
             attempt?.end(summary !== body)
-            if (summary === body) fallback('invalid or truncated stream')
+            if (summary === body) fallback('invalid', 'invalid or truncated stream')
           } else if ([400, 404, 405, 415, 422, 501].includes(result.status)) {
             await discard(result)
-            fallback(`HTTP ${result.status}`)
+            fallback('preflightHttp', `HTTP ${result.status}`, result.status)
           } else throw await failure(result)
         } catch (error: unknown) {
           if (!(error instanceof CompactTransportError)) throw error
           attempt?.end(false)
-          fallback(`TRANSPORT: ${error.message}`)
+          fallback(error.stage, `TRANSPORT: ${error.stage}`)
         }
       }
       phase = summary === body ? 'summary' : 'compacted summary'
-      let response = await post('sse', JSON.stringify(summary))
+      const summaryJson = JSON.stringify(summary)
+      const summaryBytes = Buffer.byteLength(summaryJson)
+      let response = await post('sse', summaryJson, summaryBytes)
       if (summary !== body && (response.status === 400 || response.status === 422)) {
         // A definitive pre-stream rejection permits exactly one ordinary summary.
         await discard(response)
-        fallback(`summary HTTP ${response.status}`)
+        fallback('summaryHttp', `summary HTTP ${response.status}`, response.status)
         phase = 'summary'
         response = await post('sse', JSON.stringify(body))
       }
@@ -1290,9 +1294,11 @@ export class CodexAdapter extends LlmAdapter {
       if (response.body === null) {
         throw new LlmError('codex API returned no response body', EMPTY_RESPONSE_CODE)
       }
+      let summaryHasText = false
       for await (const chunk of streamResponses(response.body, watchdog.pulse)) {
         signal.throwIfAborted()
         attempt?.observe(chunk)
+        if (compaction && !summaryHasText && chunk.type === 'text-delta' && chunk.text.trim()) summaryHasText = true
         if (chunk.type === 'usage') {
           attempt?.usage(chunk.usage)
           yield extra ? { type: 'usage', usage: summaryUsage(extra, chunk.usage) } : chunk
@@ -1300,7 +1306,9 @@ export class CodexAdapter extends LlmAdapter {
           continue
         }
         if (chunk.type === 'finish') {
-          attempt?.end(chunk.reason.kind !== 'error' && chunk.reason.kind !== 'aborted')
+          const success = chunk.reason.kind !== 'error' && chunk.reason.kind !== 'aborted'
+          attempt?.end(success)
+          compaction?.end(chunk.reason.kind === 'stop' && summaryHasText, summaryBytes)
           if (extra) yield { type: 'usage', usage: extra }
         }
         yield chunk
@@ -1325,6 +1333,7 @@ export class CodexAdapter extends LlmAdapter {
       })
     } finally {
       attempt?.end(false)
+      compaction?.end(false)
       watchdog.signal.removeEventListener('abort', abortTurn)
       watchdog.stop()
       turn.stop()

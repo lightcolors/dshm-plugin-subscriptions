@@ -37,12 +37,30 @@ export interface CodexEvent {
   code?: string
 }
 
+export type CompactReason = 'invalid' | 'preflightHttp' | 'send' | 'read' | 'summaryHttp' | 'unknown'
+export interface CompactStats {
+  started: number
+  pending: number
+  nativeFinished: number
+  fallbackFinished: number
+  unfinished: number
+  fullBytes: number
+  compactedBytes: number
+  reasons: Record<CompactReason, number>
+}
+
+export interface CompactFlow {
+  fallback(reason: CompactReason, status?: number): void
+  end(success: boolean, summaryBytes?: number): void
+}
+
 export interface CodexDiagnostics extends CodexSocketState {
   configured: CodexTransport
   zstdEnabled: boolean
   compactEnabled: boolean
   last?: AttemptDetails & AttemptTiming & { at: number; kind: AttemptKind; incremental: boolean; outcome: 'pending' | 'success' | 'failed' }
   timing?: TimingSnapshot
+  compaction?: CompactStats
   reused: number
   incrementalSuccess: number
   pending?: number
@@ -112,6 +130,11 @@ export class CodexMetrics {
   startHandshake() { return this.timing.startHandshake() }
 
   private readonly events: CodexEvent[] = []
+  private readonly compaction: CompactStats = {
+    started: 0, pending: 0, nativeFinished: 0, fallbackFinished: 0, unfinished: 0,
+    fullBytes: 0, compactedBytes: 0,
+    reasons: { invalid: 0, preflightHttp: 0, send: 0, read: 0, summaryHttp: 0, unknown: 0 },
+  }
   private last: CodexDiagnostics['last']
   private readonly sseReasons: Record<SseReason, number> = {
     configured: 0, noSession: 0, auxiliary: 0, summary: 0, protected: 0, bypass: 0, busy: 0, handshake: 0, stale: 0, unknown: 0,
@@ -139,6 +162,7 @@ export class CodexMetrics {
     return {
       configured, zstdEnabled, compactEnabled, ...sockets, ...this.wire,
       timing: this.timing.snapshot(),
+      compaction: { ...this.compaction, reasons: { ...this.compaction.reasons } },
       sseReasons: { ...this.sseReasons }, plainReasons: { ...this.plainReasons },
       ...this.last ? { last: { ...this.last } } : {},
       recent: this.events.map(event => ({ ...event })),
@@ -166,9 +190,34 @@ export class CodexMetrics {
     if (this.events.length > MAX_EVENTS) this.events.pop()
   }
 
-  compactFallback(): void {
-    this.totals.compactFallbacks++
-    this.event('compactFallback')
+  /** One logical checkpoint may contain several HTTP attempts. Never retain request objects. */
+  beginCompaction(fullBytes: number): CompactFlow {
+    const stats = this.compaction
+    stats.started++
+    stats.pending++
+    let ended = false
+    let fallback = false
+    return {
+      fallback: (reason, status) => {
+        if (ended || fallback) return
+        fallback = true
+        recordReason(stats.reasons, reason)
+        this.totals.compactFallbacks++
+        this.event('compactFallback', status === undefined ? {} : { status })
+      },
+      end(success, summaryBytes) {
+        if (ended) return
+        ended = true
+        stats.pending--
+        if (!success) stats.unfinished++
+        else if (fallback) stats.fallbackFinished++
+        else if (summaryBytes !== undefined && count(summaryBytes) && count(fullBytes)) {
+          stats.nativeFinished++
+          stats.fullBytes += fullBytes
+          stats.compactedBytes += summaryBytes
+        } else stats.unfinished++
+      },
+    }
   }
 
   begin(kind: AttemptKind, sent: number, baseline = sent, incremental = false, details?: AttemptDetails): CodexAttempt {
