@@ -68,9 +68,11 @@ function compactInput(body: CodexBody, output: unknown): CodexBody['input'] | un
 export async function readCompact(response: Response, body: CodexBody, watchdog: IdleWatchdog) {
   if (!response.body) return
   const items: ResponsesStreamEvent['item'][] = []
+  let responseId: string | undefined
+  let inconsistent = false
   for await (const frame of parseSse(response.body, watchdog.pulse, 8 * 1024 * 1024)) {
     watchdog.signal.throwIfAborted()
-    let event: ResponsesStreamEvent
+    let event: ResponsesStreamEvent & { response_id?: string }
     try { event = JSON.parse(frame.data) } catch { return }
     if (typeof event?.type !== 'string') return
     if (event.type === 'error' || event.type === 'response.failed' || event.type === 'response.incomplete') {
@@ -83,15 +85,24 @@ export async function readCompact(response: Response, body: CodexBody, watchdog:
       }
       throw responsesFailure(code, failure?.message ?? event.message, failure?.headers)
     }
-    if (event.type === 'response.output_item.done') items.push(event.item)
+    // IDs may be omitted. A conflict invalidates provisional data, but keep
+    // reading so a terminal provider error still takes priority over fallback.
+    for (const id of [event.response_id, event.response?.id]) {
+      if (id === undefined) continue
+      if (typeof id !== 'string' || !id || (responseId !== undefined && responseId !== id)) inconsistent = true
+      else responseId = id
+    }
+    if (event.type === 'response.output_item.done' && !inconsistent) items.push(event.item)
     if (event.type !== 'response.completed') continue
     const payload = event.response
-    if (!payload || payload.error || (payload.status !== undefined && payload.status !== 'completed')) return
+    if (inconsistent || !payload || typeof payload !== 'object' || Array.isArray(payload)
+      || payload.error || (payload.status !== undefined && payload.status !== 'completed')) return
     const raw = payload.usage
     const usage = raw && Number.isSafeInteger(raw.input_tokens) && Number.isSafeInteger(raw.output_tokens)
       ? mapResponsesUsage(raw) : undefined
-    const input = compactInput(body, payload.output ?? items)
-    const consistent = !items.length || !payload.output
+    // Only an omitted output permits using item.done as the sole source.
+    const input = compactInput(body, payload.output === undefined ? items : payload.output)
+    const consistent = !items.length || payload.output === undefined
       || JSON.stringify(input) === JSON.stringify(compactInput(body, items))
     return { input: consistent ? input : undefined, usage: usage && validCodexUsage(usage) ? usage : undefined }
   }
