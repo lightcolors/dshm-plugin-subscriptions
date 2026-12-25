@@ -67,6 +67,14 @@ Try `websocket` first to check network and proxy support, then opt into `websock
 - Each adapter keeps up to eight connections and closes them after 60 seconds of inactivity. Connections are isolated by account, session and model, and are not reused across credential or proxy route changes. Failed handshakes, a five-second handshake timeout, a busy connection or an entirely busy pool fall back to full SSE requests. A shorter stream idle timeout or caller cancellation takes precedence.
 - Only cached mode uses `previous_response_id` from the last successful response on that connection. The history (including the previous output), instructions, tools and other request settings must match; otherwise the full input is sent. The in-memory continuation record contains only a response ID, prefix length and digest, never written to disk. Smaller uploads do not guarantee lower token usage.
 - If the first frame explicitly rejects a continuation with `previous_response_not_found`, the adapter drops the connection and switches once to full SSE. The transport does not replay a request on a disconnect after sending or after partial output. Account pool and host retry policies still apply independently.
+- `STREAM_CLOSED` means the stream ended without a completion event after sending. WebSocket diagnostics include the frame count, request mode, whether output began, and a close code if available, not the peer's reason text. Even zero frames do not prove the request was unprocessed; verify external actions before retrying. The next ordinary request on the same account, session and model within two minutes uses full SSE once.
+- Two consecutive handshake failures or post-send disconnects within two minutes switch ordinary requests to full SSE for five minutes. The next real request after that tries WebSocket again, without background traffic. Success resets protection. A failed attempt within two minutes of expiry starts another five-minute window. Up to eight records are kept in memory. Cancellation, logout and stream idle timeout do not count as connection failures. Logout clears the relevant records.
+
+### Failures and cancellation
+
+Codex handles explicit 429, 502, 503 and 504 retry hints consistently across HTTP, SSE and WebSocket. Subscription window resets take precedence on 429. Gateway cooldowns apply only to the affected account/model pair. Before output starts, Google AI Ultra retries 502, 503 and 504 at most twice, waiting at least two and four seconds respectively. Waits over 30 seconds are reported to the caller rather than blocking in the adapter.
+
+Cancellation stops delivery of buffered tool arguments and completion events. It cannot undo tools already executed. The pool can switch members only for eligible failures before content is delivered.
 
 ### Codex native compaction and statistics
 
@@ -74,10 +82,15 @@ Try `websocket` first to check network and proxy support, then opt into `websock
 
 An unsupported trigger, incompatible result, decoded stream over 8 MiB or a transport failure during precompaction allows one ordinary summary using the full input. The preflight may already have incurred usage. An explicit HTTP 400/422 rejection of compacted input before streaming also permits one ordinary summary. No fallback on cancellation, watchdog timeout, credential failure, throttling, or a disconnect during the summary. Set `codexNativeCompact: false` to disable without affecting existing checkpoints.
 
-Open **Settings → Subscriptions → Codex → Codex transport, cache and token statistics** and refresh on demand. Totals cover inference and compaction across Codex accounts since plugin load, resetting on reload. These counters do not retain sessions, account identifiers or request contents, poll upstream quota or change existing usage-history storage.
+Open **Settings → Subscriptions → Codex → Codex diagnostics and usage statistics** and choose **Refresh statistics** to read a new snapshot. Totals cover inference and compaction across Codex accounts since plugin load, resetting on reload. Reading diagnostics only accesses memory. It does not poll upstream quota, consume recovery attempts or change existing usage-history storage.
+
+- **Transport snapshot:** the configured mode is not necessarily the last transport used. The most recently started attempt wins across concurrent sessions. Titles, summaries and fallbacks may use SSE even in `websocket-cached` mode. Reusing a socket does not guarantee an incremental payload: a missing or changed prefix, no new input or an unusable previous result requires full input.
+- **Recent events:** up to 12, newest first. For early closes, check the close code if available, frames read and partial output, then look for a one-off bypass or temporary protection. Protection is per account/session/model combination; the earliest active deadline is shown. Events exclude session and account identifiers, request data, credentials and raw errors. Adjacent events need not belong to the same session.
+- **Account status:** account rows show available cooldown, rate limit and credential refresh information. Unlike refreshing usage, **Refresh account status** only reads the selected provider's in-memory snapshot; it does not poll quota, refresh credentials or clear cooldowns. Missing records do not establish account availability or remaining quota.
 
 - Native preflight streams count under Compact, not SSE. Valid results count validated native items, not committed DSH checkpoints. A valid result can still be rejected during the SSE summary and trigger a fallback. Retries count again; incremental attempts are a subset of WebSocket. Unsent handshakes do not count. Rejected, cancelled after dispatch and unfinished attempts count as failures.
 - The baseline is the full JSON size for each attempt without delta transport or Zstd. Sent bytes measure payloads passed to the transport, not headers, frames, responses or confirmed delivery. Native precompaction and summarization count separately; the difference between the two byte totals does not measure native compaction savings.
+- Incremental and Zstd savings are separate. Zstd reduction = 1 − total compressed bytes / corresponding uncompressed bytes, only for attempts actually using Zstd. Rejected compressed attempts count; plain retries count separately. Negative savings mean a larger payload, not a change in billing or a measurement of end-to-end traffic.
 - Cached input share = cache-read tokens / total input tokens including cache reads. Output includes reasoning. Only valid reports count; no input displays `—`. Missing usage reports do not imply free requests.
 
 ### `rateLimit` Options
@@ -128,7 +141,7 @@ The plugin skips legacy `antigravity` auth entries, provider preferences, tool h
 | `pool.strategy` | `'priority' \| 'quota_aware' \| 'quota_normalized'` | `'quota_aware'` | Member selection strategy. See [Pool and rate limits](./pool-and-rate-limits.md). |
 | `pool.switchMargin` | `number` (≥ `1`) | `2` | Hysteresis multiplier for `quota_aware` / `quota_normalized`: a challenger must out-score the sticky member by more than this factor to take over. |
 | `pool.autoAccounts` | `boolean` | `true` | Automatically pool every discovered catalog model across eligible accounts of that provider (also controls `image_generate` account scheduling). |
-| `pool.autoFamilies` | `boolean` | *(deprecated)* | Legacy alias for `pool.autoAccounts`. |
+| `pool.autoFamilies` | `boolean` | *(deprecated)* | Used only if `pool.autoAccounts` is absent. Set `pool.autoAccounts: false` explicitly to disable automatic pooling on older releases too. |
 | `pool.families` | `Record<string, PoolMemberRef[]>` | `{}` | Explicit same-provider member lists keyed by catalog model ID, replacing automatic pooling for those models. Each member has `{ provider, model, account? }` (omitting `account` uses the default account). |
 | `pool.tiers` | `Record<string, PoolMemberRef[]>` | `{}` | Optional extra picker rows with heterogeneous (cross-model or cross-provider) fallback lists, displayed under the first member's provider. |
 
