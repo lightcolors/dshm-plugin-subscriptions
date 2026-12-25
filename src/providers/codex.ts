@@ -847,6 +847,10 @@ export class CodexAdapter extends LlmAdapter {
   }
 
   clearConnections(account?: string, cause?: 'expired'): void { this.sockets.clear(account, cause) }
+  diagnostics() {
+    return this.options.metrics?.diagnostics(this.options.transport ?? 'sse', this.options.requestZstd === true,
+      this.options.nativeCompact === true, this.sockets.state())
+  }
   dispose(): void { this.sockets.dispose() }
 
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
@@ -1131,26 +1135,35 @@ export class CodexAdapter extends LlmAdapter {
     const turn = this.sockets.beginTurn(account, options.signal)
     const watchdog = idleWatchdog(turn.signal, this.options.streamIdleTimeoutMs)
     let attempt: CodexAttempt | undefined
+    const abortTurn = () => {
+      // A paused SSE reader may never enter finally. The socket path owns its own attempt.
+      attempt?.end(false)
+      turn.stop()
+    }
+    watchdog.signal.addEventListener('abort', abortTurn, { once: true })
     let privateInput = false
+    let onSocket = false
     let phase = 'compact'
     try {
       const { signal } = watchdog
       signal.throwIfAborted()
+      account ??= await withAbortSignal(() => this.options.tokens.defaultAccount(), signal)
       let session = await withAbortSignal(() => this.options.tokens.session(account), signal)
       signal.throwIfAborted()
       const modalities = this.options.models.find(entry => entry.id === options.model)?.inputModalities ?? CODEX_MODALITIES
-      const messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(),
-        signal, undefined, undefined, !modalities.includes('image'))
+      const history = projectCodexMessages(options.messages)
       const speed = this.options.speedFor
       const fast = speed !== undefined && await withAbortSignal(async () => speed(options.sessionId, options.model), signal)
-      const last = messages.at(-1)
+      const last = history.at(-1)
       const directive = this.options.nativeCompact === true && options.purpose === 'compaction'
         && last?.role === 'user' && last.source?.kind !== 'tool' && last.toolCallId === undefined && last.tool_call_id === undefined
         && last.content.length === 1 && last.content[0].type === 'text'
         ? last.content[0].text : undefined
       // Flush deferred tool images before the directive, never after it.
-      const resolved = toResponsesInput(projectToolHistory(directive ? messages.slice(0, -1) : messages), options.system)
-      if (directive) resolved.input.push(...toResponsesInput(messages.slice(-1)).input)
+      const messages = await resolveImages(projectToolHistory(directive ? history.slice(0, -1) : history),
+        this.options.resolveAttachments?.(), signal, undefined, undefined, !modalities.includes('image'))
+      const resolved = toResponsesInput(messages, options.system)
+      if (directive) resolved.input.push(...toResponsesInput(history.slice(-1)).input)
       const body = codexRequestBody(options, resolved, fast)
       const requestId = deterministicSessionId(options.sessionId)
       const headersFor = (credentials: CodexSession) => ({
@@ -1162,8 +1175,10 @@ export class CodexAdapter extends LlmAdapter {
       })
       signal.throwIfAborted()
       if (websocket && options.sessionId && options.purpose === undefined) {
+        onSocket = true
         const served = yield* this.sockets.stream(CODEX_API_URL, account, headersFor(session), body, watchdog)
         if (served) return
+        onSocket = false
         signal.throwIfAborted()
       }
       const discard = async (response: Response) => {
@@ -1177,7 +1192,7 @@ export class CodexAdapter extends LlmAdapter {
         const baseline = Buffer.byteLength(json)
         const send = (compressed?: Uint8Array<ArrayBuffer>) => {
           signal.throwIfAborted()
-          attempt = this.options.metrics?.begin(kind, compressed?.byteLength ?? baseline, baseline)
+          attempt = this.options.metrics?.begin(kind, compressed?.byteLength ?? baseline, baseline, false, { zstd: !!compressed })
           return proxiedFetch(CODEX_API_URL, {
             method: 'POST', body: compressed ?? json, signal,
             headers: {
@@ -1196,11 +1211,13 @@ export class CodexAdapter extends LlmAdapter {
           ? await compressCodexRequest(json) : undefined
         let response = await send(compressed)
         if (compressed && response.status === 415) {
+          this.options.metrics?.event('zstdRejected', { status: 415 })
           await discard(response)
           response = await send()
         }
         if (response.status === 401 && !refreshed) {
           await discard(response)
+          this.options.metrics?.event('refresh', { status: 401 })
           const next = await withAbortSignal(() => this.options.tokens.session(account, true), signal)
           signal.throwIfAborted()
           // A shared workspace can contain more than one ChatGPT user.
@@ -1284,6 +1301,11 @@ export class CodexAdapter extends LlmAdapter {
       const reason = turn.signal.reason
       if (!options.signal?.aborted && reason instanceof LlmError && reason.code === 'INVALID_CREDENTIAL') throw reason
       const failure = mapFetchFailure('codex API', error, watchdog, turn.signal)
+      // WS closes already have a richer structured record from the socket.
+      if (failure.code !== 'ABORTED' && !(onSocket && failure.code === 'STREAM_CLOSED')) {
+        const status = failure.failure.status
+        this.options.metrics?.event('failure', { code: failure.code, ...status === undefined ? {} : { status } })
+      }
       if (!privateInput) throw failure
       // Error bodies and parse exceptions may echo private compaction items.
       const { status, providerRetryAfterMs } = failure.failure
@@ -1293,6 +1315,7 @@ export class CodexAdapter extends LlmAdapter {
       })
     } finally {
       attempt?.end(false)
+      watchdog.signal.removeEventListener('abort', abortTurn)
       watchdog.stop()
       turn.stop()
     }

@@ -1,4 +1,46 @@
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { CodexTransport } from './codex-websocket.js'
+
+export interface CodexSocketState {
+  openSockets: number
+  protectedRoutes: number
+  bypassRoutes: number
+  protectUntil?: number
+}
+
+type AttemptKind = 'sse' | 'websocket' | 'compact'
+interface AttemptDetails {
+  reused?: boolean
+  miss?: 'cold' | 'changed' | 'disabled'
+  zstd?: boolean
+}
+
+export type CodexEventKind = 'handshake' | 'busy' | 'stale' | 'bypass' | 'protected' | 'protect' | 'restored' | 'closed'
+  | 'zstdRejected' | 'compactFallback' | 'refresh' | 'failure'
+export interface CodexEvent {
+  kind: CodexEventKind
+  at: number
+  frames?: number
+  closeCode?: number
+  partial?: boolean
+  status?: number
+  code?: string
+}
+
+export interface CodexDiagnostics extends CodexSocketState {
+  configured: CodexTransport
+  zstdEnabled: boolean
+  compactEnabled: boolean
+  last?: AttemptDetails & { at: number; kind: AttemptKind; incremental: boolean; outcome: 'pending' | 'success' | 'failed' }
+  reused: number
+  incrementalSuccess: number
+  incrementalSavedBytes: number
+  zstdRequests: number
+  zstdRejected: number
+  zstdBaselineBytes: number
+  zstdSentBytes: number
+  recent: CodexEvent[]
+}
 
 /** Adapter lifetime only. No session keys, account identifiers, prompts or headers. */
 export interface CodexMetricsSnapshot {
@@ -17,6 +59,7 @@ export interface CodexMetricsSnapshot {
   outputTokens: number
   reasoningTokens: number
   usageReports: number
+  diagnostics?: CodexDiagnostics
 }
 
 export interface CodexAttempt {
@@ -25,6 +68,9 @@ export interface CodexAttempt {
 }
 
 const count = (n: number) => Number.isSafeInteger(n) && n >= 0
+const safeCodes = new Set(['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'RATE_LIMIT', 'QUOTA', 'SERVER',
+  'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'MALFORMED_RESPONSE', 'EMPTY_RESPONSE', 'CONTEXT_WINDOW_EXCEEDED'])
+const MAX_EVENTS = 12
 
 export function validCodexUsage(usage: TokenUsage): boolean {
   const { inputTokens, cacheReadTokens = 0, outputTokens, reasoningTokens = 0 } = usage
@@ -34,6 +80,12 @@ export function validCodexUsage(usage: TokenUsage): boolean {
 
 /** Counts application payloads handed to the transport, not TLS or HTTP framing. */
 export class CodexMetrics {
+  private readonly events: CodexEvent[] = []
+  private last: CodexDiagnostics['last']
+  private readonly wire = {
+    reused: 0, incrementalSuccess: 0, incrementalSavedBytes: 0,
+    zstdRequests: 0, zstdRejected: 0, zstdBaselineBytes: 0, zstdSentBytes: 0,
+  }
   private readonly totals: CodexMetricsSnapshot = {
     requests: 0, sse: 0, websocket: 0, incremental: 0, compact: 0, failed: 0,
     compactAccepted: 0, compactFallbacks: 0,
@@ -41,12 +93,54 @@ export class CodexMetrics {
     outputTokens: 0, reasoningTokens: 0, usageReports: 0,
   }
 
-  snapshot(): CodexMetricsSnapshot { return { ...this.totals } }
+  snapshot(diagnostics?: CodexDiagnostics): CodexMetricsSnapshot {
+    return diagnostics ? { ...this.totals, diagnostics } : { ...this.totals }
+  }
 
-  compactFallback(): void { this.totals.compactFallbacks++ }
+  diagnostics(configured: CodexTransport, zstdEnabled: boolean, compactEnabled: boolean, sockets: CodexSocketState): CodexDiagnostics {
+    return {
+      configured, zstdEnabled, compactEnabled, ...sockets, ...this.wire,
+      ...this.last ? { last: { ...this.last } } : {},
+      recent: this.events.map(event => ({ ...event })),
+    }
+  }
 
-  begin(kind: 'sse' | 'websocket' | 'compact', sent: number, baseline = sent, incremental = false): CodexAttempt {
+  /** Copy only allowlisted scalar fields. Never retain error objects, text, headers or IDs. */
+  event(kind: CodexEventKind, details: Partial<Omit<CodexEvent, 'kind' | 'at'>> = {}): void {
+    const record: CodexEvent = { at: Date.now(), kind }
+    const { frames, closeCode, partial, status, code } = details
+    if (frames !== undefined && count(frames)) record.frames = frames
+    if (closeCode !== undefined && count(closeCode) && closeCode >= 1000 && closeCode <= 4999) record.closeCode = closeCode
+    if (typeof partial === 'boolean') record.partial = partial
+    if (status !== undefined && count(status) && status >= 400 && status < 600) record.status = status
+    if (typeof code === 'string') record.code = safeCodes.has(code) ? code : 'OTHER'
+    if (kind === 'zstdRejected') this.wire.zstdRejected++
+    this.events.unshift(record)
+    if (this.events.length > MAX_EVENTS) this.events.pop()
+  }
+
+  compactFallback(): void {
+    this.totals.compactFallbacks++
+    this.event('compactFallback')
+  }
+
+  begin(kind: AttemptKind, sent: number, baseline = sent, incremental = false, details?: AttemptDetails): CodexAttempt {
     const totals = this.totals
+    // A late finish on an older parallel call must not replace the latest start.
+    const last: NonNullable<CodexDiagnostics['last']> = { at: Date.now(), kind, incremental, outcome: 'pending' }
+    this.last = last
+    const wire = this.wire
+    if (kind === 'websocket') {
+      last.reused = details?.reused === true
+      if (last.reused) wire.reused++
+      if (incremental) wire.incrementalSavedBytes += baseline - sent
+      else if (details?.miss) last.miss = details.miss
+    } else if (kind === 'sse' && details?.zstd) {
+      last.zstd = true
+      wire.zstdRequests++
+      wire.zstdBaselineBytes += baseline
+      wire.zstdSentBytes += sent
+    }
     totals.requests++
     totals[kind]++
     if (incremental) totals.incremental++
@@ -65,9 +159,12 @@ export class CodexMetrics {
         totals.reasoningTokens += value.reasoningTokens ?? 0
       },
       end(success) {
-        if (!ended && success && kind === 'compact') totals.compactAccepted++
-        if (!ended && !success) totals.failed++
+        if (ended) return
         ended = true
+        last.outcome = success ? 'success' : 'failed'
+        if (success && kind === 'compact') totals.compactAccepted++
+        if (success && incremental) wire.incrementalSuccess++
+        if (!success) totals.failed++
       },
     }
   }
