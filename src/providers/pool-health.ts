@@ -137,10 +137,11 @@ export function classifyPoolFailure(error: unknown, provider: ProviderId): PoolF
     case 'MISSING_CREDENTIAL':
       return { action: 'switch', cooldownMs: AUTH_COOLDOWN_MS, reason: error.code, scope: 'account' }
     case 'SERVER':
-      // Codex Responses may disclose a member-local overload wait inside an SSE error.
-      return { action: 'switch', cooldownMs: (provider === 'codex' ? retryAfterMs(error) : undefined) ?? TRANSIENT_COOLDOWN_MS, reason: error.code, scope: 'member' }
-    case 'TIMEOUT':
-      return { action: 'switch', cooldownMs: TRANSIENT_COOLDOWN_MS, reason: error.code, scope: 'member' }
+    case 'TIMEOUT': {
+      // A gateway may supply a member-local Retry-After on 504 as well as 502/503.
+      const wait = provider === 'codex' || provider === 'google-ai-ultra' ? retryAfterMs(error) : undefined
+      return { action: 'switch', cooldownMs: wait ?? TRANSIENT_COOLDOWN_MS, reason: error.code, scope: 'member' }
+    }
     case 'EMPTY_RESPONSE':
     case 'TRANSPORT':
       return { action: 'switch' }
@@ -155,6 +156,16 @@ export function classifyPoolFailure(error: unknown, provider: ProviderId): PoolF
     default:
       return { action: 'throw' }
   }
+}
+
+/** Aggregated by scope and cause; no member keys, model IDs or raw failure text. */
+export interface CooldownSummary {
+  scope: 'account' | 'model'
+  cause: 'limit' | 'auth' | 'other'
+  count: number
+  until: number
+  /** Provider reset when later than the pool's next eligibility check. */
+  retryUntil?: number
 }
 
 interface HealthRecord {
@@ -217,6 +228,8 @@ export interface PoolHealthOptions {
  */
 export class PoolHealthRegistry {
   private readonly records = new Map<string, HealthRecord>()
+  // Track only attempts waiting for their first content, never all historical logins.
+  private readonly attempts = new Set<{ provider: ProviderId; account: string }>()
   private nextId = 0
   private enabled: boolean
 
@@ -232,6 +245,36 @@ export class PoolHealthRegistry {
   setEnabled(enabled: boolean): void {
     this.enabled = enabled
     if (!enabled) this.records.clear()
+  }
+
+  /** Read existing records only: no probes, pruning, or changes to routing. */
+  cooldownsFor(provider: ProviderId, accounts: readonly string[], now: number): Map<string, CooldownSummary[]> {
+    const summaries = new Map<string, CooldownSummary[]>()
+    if (!this.records.size || !accounts.length) return summaries
+    // Both account and model strings may contain '/'. Match a complete known
+    // account prefix, longest first, instead of returning a substring of a key.
+    const prefixes = accounts.map(account => ({ account, prefix: `${provider}/${account}/` }))
+      .sort((a, b) => b.prefix.length - a.prefix.length)
+    for (const [key, record] of this.records) {
+      if (record.unavailableUntil <= now || !key.startsWith(`${provider}/`)) continue
+      const owner = prefixes.find(({ prefix }) => key.startsWith(prefix))
+      if (!owner) continue
+      const scope = key === accountKey(provider, owner.account) ? 'account' : 'model'
+      const cause = isQuotaCooldownReason(record.reason) || record.reason === GOOGLE_ALLOWANCE_LIMIT_CODE ? 'limit'
+        : [ACCOUNT_SUSPENDED_CODE, 'AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL'].includes(record.reason) ? 'auth' : 'other'
+      const list = summaries.get(owner.account) ?? []
+      const item = list.find(row => row.scope === scope && row.cause === cause)
+      if (item) {
+        item.count++
+        item.until = Math.max(item.until, record.unavailableUntil)
+        const latestRetry = Math.max(item.retryUntil ?? 0, record.retryUntil)
+        if (latestRetry > item.until) item.retryUntil = latestRetry
+        else delete item.retryUntil
+      } else list.push({ scope, cause, count: 1, until: record.unavailableUntil,
+        ...record.retryUntil > record.unavailableUntil ? { retryUntil: record.retryUntil } : {} })
+      summaries.set(owner.account, list)
+    }
+    return summaries
   }
 
   /** Whether a member may serve: neither it nor its whole account is cooling. */
@@ -384,8 +427,21 @@ export class PoolHealthRegistry {
     return earliest
   }
 
+  /** A late failure must not park a replacement login with the same account key. */
+  beginAttempt(provider: ProviderId, account: string) {
+    const attempt = { provider, account }
+    this.attempts.add(attempt)
+    return {
+      current: () => this.attempts.has(attempt),
+      end: () => { this.attempts.delete(attempt) },
+    }
+  }
+
   /** Drop records of one provider, or of a single account when given (auth changes). */
   clear(provider: ProviderId, account?: string): void {
+    for (const attempt of this.attempts) {
+      if (attempt.provider === provider && (account === undefined || attempt.account === account)) this.attempts.delete(attempt)
+    }
     const prefix = account === undefined ? `${provider}/` : `${provider}/${account}/`
     for (const key of [...this.records.keys()]) {
       if (key.startsWith(prefix)) this.records.delete(key)

@@ -11,7 +11,7 @@
  * over time converges on every window hitting zero right at its reset.
  */
 
-import { isMissingOrInvalidCredential, OAuthEndpointError } from './common.js'
+import { isMissingOrInvalidCredential, OAuthEndpointError, withAbortSignal } from './common.js'
 import type { ProviderUsage, UsageWindow } from './common.js'
 import type { ProviderId } from '../auth/store.js'
 import type { ConcretePoolMember } from './pool-family.js'
@@ -25,6 +25,14 @@ export const QUOTA_FULL_PERCENT = 95
 export const QUOTA_EXHAUSTED_PERCENT = 100
 /** How long a usage snapshot is trusted before a background refresh. */
 export const USAGE_TTL_MS = 5 * 60_000
+/** Keep a slow shared lookup alive for Settings without holding up inference. */
+export const USAGE_FETCH_TIMEOUT_MS = 25_000
+export const USAGE_ROUTING_WAIT_MS = 10_000
+
+export function pollUsage(fetcher: (signal: AbortSignal) => Promise<ProviderUsage>): Promise<ProviderUsage> {
+  const signal = AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS)
+  return withAbortSignal(() => fetcher(signal), signal)
+}
 
 /** Assumed window length when the provider discloses no `resetsAt`. */
 const FALLBACK_HORIZON_MS: Record<UsageWindow['kind'], number> = {
@@ -101,6 +109,7 @@ interface SnapshotEntry {
 interface FailureEntry {
   snapshot?: undefined
   error: unknown
+  timeoutStreak?: number
   at: number
   /** Overrides `ttlMs` — the endpoint's own `retry-after` when it sent one. */
   cooldownMs: number
@@ -170,7 +179,10 @@ export class PoolUsageTracker {
       // The cooldown expired: fall through to a fresh, blocking attempt.
     }
     try {
-      const snapshot = await this.refresh(key, fetcher)
+      const pending = this.refresh(key, fetcher)
+      // A routing wait timeout is not a failed poll. The shared work may
+      // still satisfy the badge or the next request; don't poison the cache.
+      const snapshot = await withAbortSignal(() => pending, AbortSignal.timeout(USAGE_ROUTING_WAIT_MS))
       const stored = this.entries.get(key)
       const current = stored?.snapshot === snapshot ? stored : undefined
       const fresh = current !== undefined && Number.isFinite(current.at) && current.at >= minFetchedAt
@@ -239,7 +251,7 @@ export class PoolUsageTracker {
       // fetch that just failed on THIS call: `refresh` recorded whatever
       // snapshot was on record before it ran onto the new failure entry.
       const failed = this.entries.get(key)
-      if (failed?.snapshot === undefined && failed?.lastSnapshot !== undefined) return failed.lastSnapshot
+      if (failed?.snapshot === undefined && failed?.lastSnapshot !== undefined && failed.error === error) return failed.lastSnapshot
       throw error
     }
   }
@@ -253,13 +265,14 @@ export class PoolUsageTracker {
   ): Promise<ProviderUsage> {
     const snapshot = await this.snapshotFor(provider, account, force, options)
     const entry = this.entries.get(`${provider}/${account}`)
-    if (!entry) return snapshot
+    if (!entry || (entry.snapshot ?? entry.lastSnapshot) !== snapshot) return snapshot
     const fetchedAt = entry.snapshot !== undefined ? (entry.fetchedAt ?? entry.at) : entry.lastSnapshotAt
     return {
       ...snapshot,
       ...(fetchedAt === undefined || !Number.isFinite(fetchedAt) ? {} : { fetchedAt, staleAt: fetchedAt + this.ttlMs }),
       stale: entry.snapshot === undefined || Date.now() - entry.at >= this.ttlMs,
       refreshFailed: entry.snapshot === undefined,
+      ...(entry.snapshot === undefined && entry.timeoutStreak ? { timeoutStreak: entry.timeoutStreak } : {}),
       ...(entry.snapshot === undefined ? { retryAt: entry.at + entry.cooldownMs } : {}),
     }
   }
@@ -276,16 +289,20 @@ export class PoolUsageTracker {
     if (entry?.snapshot !== undefined) this.entries.set(key, { ...entry, at: Number.NEGATIVE_INFINITY })
   }
 
-  /** Drop cached snapshots: one account, or a whole provider when `account` is omitted. */
+  /** Detach pending work too: a new login or redeemed reset cannot join an older poll. */
   invalidate(provider: ProviderId, account?: string): void {
     if (account !== undefined) {
       const key = `${provider}/${account}`
       this.entries.delete(key)
+      this.inflight.delete(key)
       this.lastLimitedForceAt.delete(key)
       return
     }
     for (const key of [...this.entries.keys()]) {
       if (key.startsWith(`${provider}/`)) this.entries.delete(key)
+    }
+    for (const key of this.inflight.keys()) {
+      if (key.startsWith(`${provider}/`)) this.inflight.delete(key)
     }
     for (const key of [...this.lastLimitedForceAt.keys()]) {
       if (key.startsWith(`${provider}/`)) this.lastLimitedForceAt.delete(key)
@@ -313,21 +330,28 @@ export class PoolUsageTracker {
       const lastSnapshotAt = prior?.snapshot !== undefined ? (prior.fetchedAt ?? prior.at) : prior?.lastSnapshotAt
       pending = fetcher().then(
         (snapshot) => {
+          if (this.inflight.get(key) !== pending) throw new Error('Usage lookup invalidated')
           const fetchedAt = Date.now()
           const at = pending && this.expiredFetches.has(pending) ? Number.NEGATIVE_INFINITY : fetchedAt
           this.entries.set(key, { snapshot, at, fetchedAt })
           return snapshot
         },
         (error: unknown) => {
+          if (this.inflight.get(key) !== pending) throw error
           if (isMissingOrInvalidCredential(error)) {
             // A missing login never reaches the provider and must not consume
             // the next badge refresh after the credentials become available.
             this.lastLimitedForceAt.delete(key)
           } else {
+            const timeoutStreak = error instanceof Error && error.name === 'TimeoutError' && !(error instanceof OAuthEndpointError)
+              ? (prior?.snapshot === undefined ? prior?.timeoutStreak ?? 0 : 0) + 1 : 0
             this.entries.set(key, {
               error,
               at: Date.now(),
-              cooldownMs: cooldownFor(error, this.ttlMs),
+              // Only the first timeout gets one earlier chance. Never shorten
+              // a provider's Retry-After or repeatedly poll an outage.
+              cooldownMs: timeoutStreak === 1 ? Math.min(this.ttlMs, 60_000) : cooldownFor(error, this.ttlMs),
+              ...(timeoutStreak ? { timeoutStreak } : {}),
               ...lastSnapshot === undefined ? {} : { lastSnapshot },
               ...lastSnapshotAt === undefined ? {} : { lastSnapshotAt },
             })
@@ -335,7 +359,7 @@ export class PoolUsageTracker {
           throw error
         },
       ).finally(() => {
-        this.inflight.delete(key)
+        if (this.inflight.get(key) === pending) this.inflight.delete(key)
       })
       this.inflight.set(key, pending)
     }
