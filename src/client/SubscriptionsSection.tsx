@@ -17,7 +17,8 @@ import { readUsageCache, subscribeUsage } from './usage-cache.js'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
-import type { GoogleOAuthView } from '../auth/rpc.js'
+import type { AccountDiagnostics, GoogleOAuthView } from '../auth/rpc.js'
+import { accountDiagnosticsText } from './account-diagnostics.js'
 import { en } from './locales.js'
 import {
   resetActionBlock,
@@ -27,6 +28,7 @@ import {
   resetConsumeMessageKey,
 } from './reset-action.js'
 import type { ResetConfirmationDetails } from './reset-action.js'
+import { CodexStats } from './CodexStats.js'
 import { ProviderAccountManager } from './ProviderAccountManager.js'
 import { ProviderActionIcon } from './ProviderActionIcon.js'
 import { ProviderRefreshButton } from './ProviderRefreshButton.js'
@@ -58,6 +60,7 @@ export type UsageProvider = Exclude<SubscriptionProvider, 'copilot'>
 
 /** One logged-in account as answered by the `status` endpoint. */
 export interface AccountStatus {
+  diagnostics?: AccountDiagnostics
   key: string
   account?: string
   expiresAt?: number
@@ -117,6 +120,7 @@ export interface ProviderUsage {
   staleAt?: number
   stale?: boolean
   refreshFailed?: boolean
+  timeoutStreak?: number
   retryAt?: number
 
   supported: boolean
@@ -764,6 +768,32 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
   const [proxyMessage, setProxyMessage] = useState<{ tone: 'success' | 'error'; text: string } | undefined>(undefined)
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | undefined>(undefined)
   const [poolCooldown, setPoolCooldown] = useState<boolean>()
+  // Keep this read separate from login/usage polling: refreshing diagnostics must
+  // not change the account list, trigger quota reads, or reset pool health.
+  const [healthReads, setHealthReads] = useState<Partial<Record<SubscriptionProvider, {
+    source: ProviderStatus; loading?: boolean; failed?: boolean; readAt?: number; rows?: (AccountDiagnostics | null)[]
+  }>>>({})
+  const healthSequence = useRef<Partial<Record<SubscriptionProvider, number>>>({})
+  const statusRef = useRef(statuses)
+  useLayoutEffect(() => { statusRef.current = statuses }, [statuses])
+  const readHealth = useCallback(async (provider: SubscriptionProvider) => {
+    const source = statusRef.current[provider]
+    if (!rpc || !source?.accounts.length) return
+    const seq = (healthSequence.current[provider] ?? 0) + 1
+    healthSequence.current[provider] = seq
+    setHealthReads(prev => ({ ...prev, [provider]: {
+      ...prev[provider]?.source === source ? prev[provider] : {}, source, loading: true, failed: false,
+    } }))
+    const current = () => mountedRef.current && statusRef.current[provider] === source && healthSequence.current[provider] === seq
+    try {
+      const rows = await callSubscriptionsAuth<(AccountDiagnostics | null)[]>(rpc, 'accountDiagnostics', {
+        provider, accounts: source.accounts.map(account => account.key),
+      })
+      if (current()) setHealthReads(prev => ({ ...prev, [provider]: { source, rows, readAt: Date.now() } }))
+    } catch {
+      if (current()) setHealthReads(prev => ({ ...prev, [provider]: { ...prev[provider], source, loading: false, failed: true } }))
+    }
+  }, [rpc])
   // A status poll started before a successful save may return the previous setting.
   const cooldownRevision = useRef(0)
   const [poolCooldownBusy, setPoolCooldownBusy] = useState(false)
@@ -776,12 +806,17 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
       const result = await callSubscriptionsAuth<{ cooldown: boolean }>(rpc, 'setPoolCooldown', { enabled })
       cooldownRevision.current++
       setPoolCooldown(result.cooldown)
+      for (const { id } of PROVIDERS) {
+        if (statusRef.current[id]?.accounts.some(a => a.diagnostics?.cooldowns) || healthReads[id]?.rows?.some(row => row?.cooldowns)) {
+          void readHealth(id)
+        }
+      }
     } catch {
       setPoolCooldownFailed(true)
     } finally {
       setPoolCooldownBusy(false)
     }
-  }, [rpc])
+  }, [rpc, healthReads, readHealth])
   const setProviderError = useCallback((provider: SubscriptionProvider, message: string | undefined): void => {
     if (!mountedRef.current) return
     setErrors((prev) => {
@@ -886,8 +921,9 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
     } finally {
       usageInflightRef.current.delete(key)
       if (mountedRef.current) setUsageLoading(prev => ({ ...prev, [key]: false }))
+      if (force && mountedRef.current) void readHealth(provider)
     }
-  }, [rpc])
+  }, [rpc, readHealth])
 
   // Synchronize existing telemetry without polling providers or invoking routing.
   useEffect(() => {
@@ -1178,6 +1214,7 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
         const busy = status?.busy === true
         const deviceCode = deviceCodes[id]
         const accounts = status?.accounts ?? []
+        const health = healthReads[id]?.source === status ? healthReads[id] : undefined
         return (
           <div key={id} role="tabpanel" data-subscription-provider={id} id={`${tabIdPrefix}-panel-${id}`}
             aria-labelledby={`${tabIdPrefix}-tab-${id}`} hidden={activeProvider !== id} tabIndex={0}>
@@ -1256,7 +1293,14 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
               <p style={styles.statusLine}>{status.detail}</p>
             )}
             {errors[id] !== undefined && <p style={styles.errorLine}>{errors[id]}</p>}
-            {accounts.map((account) => {
+            {id === 'codex' && <CodexStats rpc={rpc} t={t} />}
+            {accounts.length > 0 && <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+              <button type="button" disabled={!rpc || health?.loading} onClick={() => { void readHealth(id) }}>{t('healthRead')}</button>
+              <span role="status" style={styles.statusLine}>{health?.loading ? t('usageBadgeRefreshing')
+                : health?.failed ? t('healthReadFailed') : health?.readAt ? t('healthReadAt', { date: new Date(health.readAt).toLocaleString() }) : null}</span>
+            </div>}
+            {accounts.map((account, index) => {
+              const diagnostics = health?.rows ? health.rows[index] : account.diagnostics
               const usageKey = `${id}:${account.key}`
               const usage = usages[usageKey] ?? (showingPreview ? readUsageCache(rpc, usageKey) : undefined)
               const shownWindows = usage?.windows ?? []
@@ -1297,6 +1341,9 @@ function ConnectedSettings(props: SubscriptionsSectionProps & { rpc: Subscriptio
                       onLogout={revoke => { void logout(id, account.key, display, name, revoke) }}
                     />
                   </div>
+                  {diagnostics && (
+                    <p style={{ ...styles.statusLine, overflowWrap: 'anywhere' }}>{accountDiagnosticsText(diagnostics, t)}</p>
+                  )}
                   {showUsage && (
                     <div style={styles.usage}>
                       <div style={styles.usageHeader}>

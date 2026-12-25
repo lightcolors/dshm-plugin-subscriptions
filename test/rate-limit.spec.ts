@@ -253,10 +253,11 @@ test('retry-after still serves a provider that disclosed nothing else', async ()
   assert.ok(error.failure.providerRetryAfterMs >= 30_000)
 })
 
-test('a 429 that disclosed no reset warns with the headers that would have carried one', async () => {
+test('a 429 without a reset logs only the hint count, not headers or the response body', async () => {
   const warnings: string[] = []
   const response = failure(429, {
     'x-ratelimit-remaining-requests': '0',
+    'x-codex-private-label': 'synthetic-user@example.test',
     'content-type': 'application/json',
   }, '{"error":"slow down"}')
   const error = await httpLlmError(response, 'grok API', {
@@ -266,10 +267,7 @@ test('a 429 that disclosed no reset warns with the headers that would have carri
   assert.equal(error.failure.providerRetryAfterMs, undefined)
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /grok API: 429 disclosed no reset time/)
-  assert.match(warnings[0], /x-ratelimit-remaining-requests: 0/)
-  assert.match(warnings[0], /slow down/)
-  // Headers that say nothing about rate limits stay out of the diagnostic.
-  assert.doesNotMatch(warnings[0], /content-type/)
+  assert.equal(warnings[0], 'grok API: 429 disclosed no reset time; potential hint headers: 2')
 })
 
 test('a non-429 failure never emits the rate-limit diagnostic', async () => {
@@ -313,7 +311,7 @@ test('a 429 whose only signal is a snapshot header warns instead of waiting', as
   assert.equal(error.code, 'RATE_LIMIT')
   assert.equal(error.failure.providerRetryAfterMs, undefined)
   assert.equal(warnings.length, 1)
-  assert.match(warnings[0], /x-codex-primary-reset-after-seconds: 17000/)
+  assert.equal(warnings[0], 'codex API: 429 disclosed no reset time; potential hint headers: 1')
 })
 
 test("a provider reset reader still beats Google quota fields", async () => {
@@ -350,7 +348,7 @@ test('copilot uses generic retry-after and diagnoses unrecognized reset signals'
   assert.equal(noRetryAfter.failure.providerRetryAfterMs, undefined)
   assert.equal(warnings.length, 1)
   assert.match(warnings[0], /copilot API: 429 disclosed no reset time/)
-  assert.match(warnings[0], /x-ratelimit-reset: 2027-01-15T10:30:00Z/)
+  assert.equal(warnings[0], 'copilot API: 429 disclosed no reset time; potential hint headers: 1')
 })
 
 test('waiting widens the delay ceiling to the configured maximum', () => {

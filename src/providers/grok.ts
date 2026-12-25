@@ -18,6 +18,7 @@ import type { GrokSession } from '../auth/store.js'
 import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import { projectToolHistory, reconcileResponsesToolCalls } from '../translate/history.js'
 import { resolveImages } from '../translate/resolved.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
 import type { ResponsesRequestInput } from '../translate/responses.js'
@@ -633,7 +634,7 @@ export function grokRequestBody(
   return {
     model: options.model,
     ...resolved.instructions === undefined ? {} : { instructions: resolved.instructions },
-    input: resolved.input,
+    input: reconcileResponsesToolCalls(resolved.input),
     ...options.tools !== undefined && options.tools.length > 0
       ? { tools: toResponsesTools(options.tools), tool_choice: 'auto', parallel_tool_calls: true }
       : {},
@@ -930,10 +931,13 @@ export class GrokAdapter extends LlmAdapter {
   private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
     try {
+      account ??= await this.options.tokens.defaultAccount()
       let session = await this.options.tokens.session(account)
       let response = await this.request(options, session, watchdog.signal)
       if (response.status === 401) {
         // One forced refresh + retry on an unexpired-but-rejected token.
+        await response.body?.cancel().catch(() => {})
+        watchdog.signal.throwIfAborted()
         session = await this.options.tokens.session(account, true)
         response = await this.request(options, session, watchdog.signal)
       }
@@ -946,7 +950,10 @@ export class GrokAdapter extends LlmAdapter {
       if (response.body === null) {
         throw new LlmError('grok API returned no response body', EMPTY_RESPONSE_CODE)
       }
-      yield* streamResponses(response.body, () => { watchdog.pulse() })
+      for await (const chunk of streamResponses(response.body, watchdog.pulse)) {
+        watchdog.signal.throwIfAborted()
+        yield chunk
+      }
     } catch (error: unknown) {
       throw mapFetchFailure('grok API', error, watchdog, options.signal)
     } finally {
@@ -955,8 +962,9 @@ export class GrokAdapter extends LlmAdapter {
   }
 
   private async request(options: GenerateOptions, session: GrokSession, signal: AbortSignal): Promise<Response> {
-    const messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal)
-    const body = grokRequestBody(options, toResponsesInput(messages, options.system))
+    const modalities = this.options.models.find(entry => entry.id === options.model)?.inputModalities ?? grokModalities(options.model)
+    const messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal, undefined, undefined, !modalities.includes('image'))
+    const body = grokRequestBody(options, toResponsesInput(projectToolHistory(messages), options.system))
     return proxiedFetch(GROK_API_URL, {
       method: 'POST',
       headers: {

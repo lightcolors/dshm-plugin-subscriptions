@@ -1,0 +1,31 @@
+diff --git a/packages/llm/llm-deepseek/src/serialize.ts b/packages/llm/llm-deepseek/src/serialize.ts
+index 23e6df0..c82f359 100644
+--- a/packages/llm/llm-deepseek/src/serialize.ts
++++ b/packages/llm/llm-deepseek/src/serialize.ts
+@@ -24,12 +24,14 @@ function toolInput(raw: string): Record<string, unknown> {
+     : {}
+ }
+
+-function assistant(message: Message, model: string, onReplayDegrade?: (reason: string) => void): WireBlock[] {
+-  const replay = readReplay(message, model, onReplayDegrade)
++function assistant(message: Message, target: Pick<GenerateOptions<string>, 'provider' | 'model'>, onReplayDegrade?: (reason: string) => void): WireBlock[] {
++  // Dropping a foreign signature alone does not remove its reasoning text.
++  const own = message.source.kind === 'model' && message.source.provider === target.provider && message.source.model === target.model
++  const replay = own ? readReplay(message, target.model, onReplayDegrade) : undefined
+   return message.content.flatMap((block, index): WireBlock | WireBlock[] => {
+     switch (block.type) {
+       case 'text': return block.text.length === 0 ? [] : { type: 'text', text: block.text }
+-      case 'reasoning': return {
++      case 'reasoning': return !own ? [] : {
+         type: 'thinking', thinking: block.text,
+         ...replay?.[index]?.signature === undefined ? {} : { signature: replay[index].signature },
+       }
+@@ -116,7 +118,7 @@ export function serialize(
+       continue
+     }
+     const content: WireBlock[] = message.role === 'assistant'
+-      ? assistant(message, options.model, onReplayDegrade)
++      ? assistant(message, options, onReplayDegrade)
+       : message.role === 'tool'
+         ? [{ type: 'tool_result', tool_use_id: message.toolCallId, content: input(message.content), ...message.isError === undefined ? {} : { is_error: message.isError } }]
+         : message.content.flatMap((block): WireBlock[] => input([block]))

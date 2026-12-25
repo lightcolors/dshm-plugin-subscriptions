@@ -4,6 +4,7 @@ const gemini4 = ['low', 'medium', 'high', 'xhigh'] as const
 const flashLite = ['minimal', 'low', 'medium', 'high'] as const
 const profiles = [
   { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', levels: gemini4, defaultLevel: 'high' },
+  { id: 'gemini-helium', name: 'Gemini Helium', levels: ['minimal', 'low', 'medium', 'high', 'xhigh'], defaultLevel: 'high' },
   { id: 'gemini-4-neon', name: 'Gemini 4 Neon', levels: gemini4, defaultLevel: 'high' },
   { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', levels: ['low', 'medium', 'high'], defaultLevel: 'medium' },
   { id: 'gemini-3.5-flash-lite', name: 'Gemini 3.5 Flash-Lite', levels: flashLite, defaultLevel: 'low' },

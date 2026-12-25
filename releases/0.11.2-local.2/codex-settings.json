@@ -1,0 +1,5 @@
+{
+  "codexRequestZstd": true,
+  "codexTransport": "websocket-cached",
+  "codexNativeCompact": true
+}

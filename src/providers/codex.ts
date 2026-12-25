@@ -5,6 +5,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import * as zlib from 'node:zlib'
 import { matchesWindow } from '../usage/window-length.js'
 import { CODEX_CONTEXT_WINDOW, CODEX_DEFAULT_MAX_TOKENS } from '../codex-budget-defaults.js'
 import { attributionHeaders, EMPTY_RESPONSE_CODE, errorChain, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
@@ -14,16 +15,18 @@ import type {
   LlmProviderInfo,
   LlmResolvedModelInfo,
   StreamChunk,
+  TokenUsage,
 } from '@deepseek-ai/dsh-llm'
 import { ToolCallId } from '../compat.js'
 import type { CompatibleMessage as Message } from '../compat.js'
 import { decodeJwtPayload } from '../auth/jwt.js'
 import type { FlowSpec } from '../auth/oauth-flow.js'
-import type { CodexSession } from '../auth/store.js'
+import { accountKeyOf, type CodexSession } from '../auth/store.js'
 import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { resolveImages } from '../translate/resolved.js'
+import { projectToolHistory, reconcileResponsesToolCalls, toolMessageCallId, UNKNOWN_TOOL_OUTCOME } from '../translate/history.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
 import type { ResponsesRequestInput } from '../translate/responses.js'
 import {
@@ -31,6 +34,7 @@ import {
   effortDisplayName,
   httpLlmError,
   idleWatchdog,
+  llmErrorFromFailure,
   mapFetchFailure,
   mergeReasoning,
   ModelCatalogCache,
@@ -41,6 +45,7 @@ import {
   isMissingOrInvalidCredential,
   oauthEndpointError,
   OAuthEndpointError,
+  withAbortSignal,
 } from './common.js'
 import { AccountTokenManager, DISCOVERY_TIMEOUT_MS, unionAccountCatalogs } from './accounts.js'
 import type {
@@ -53,11 +58,16 @@ import type {
   UsageWindow,
 } from './common.js'
 import { proxiedFetch } from '../http.js'
+import { CodexSockets } from './codex-websocket.js'
+import type { CodexTransport, OpenCodexSocket } from './codex-websocket.js'
+import type { CodexBody } from './codex-continuation.js'
+import { compactRequest, readCompact, summaryUsage } from './codex-compact.js'
+import type { CodexAttempt, CodexMetrics } from './codex-metrics.js'
 import {
   DEFAULT_RATE_LIMIT_WAIT,
   DEFAULT_RETRY,
+  codexWindowReset,
   jsonBody,
-  resetFromFields,
   subscriptionRetryPolicy,
 } from './rate-limit.js'
 import type { RateLimitResetReader, RateLimitWait } from './rate-limit.js'
@@ -72,13 +82,6 @@ const CODEX_CALLBACK_PATH = '/auth/callback'
 export const CODEX_PREEMPT_MS = 5 * 60_000
 
 /**
- * Body fields the backend uses to name a reset. A window-exhaustion rejection
- * carries `usage_limit_reached` with the seconds left on the window — the case
- * that used to classify as a terminal quota and never be retried at all.
- */
-const CODEX_RESET_FIELDS = ['resets_in_seconds', 'reset_after_seconds', 'resets_at', 'reset_at'] as const
-
-/**
  * Reads the reset instant of the Codex window that rejected a request.
  *
  * Body only. The `x-codex-{primary,secondary}-reset-after-seconds` headers are
@@ -89,7 +92,7 @@ const CODEX_RESET_FIELDS = ['resets_in_seconds', 'reset_after_seconds', 'resets_
  * `rateLimitDiagnostics` instead.
  */
 export const codexRateLimitReset: RateLimitResetReader = (_response, body, now) =>
-  resetFromFields(jsonBody(body), CODEX_RESET_FIELDS, now)
+  codexWindowReset(jsonBody(body), now)
 
 /** Default instruction when the request carries no system prompt. */
 const DEFAULT_CODEX_INSTRUCTIONS = 'You are Codex, a coding agent based on GPT-5. '
@@ -628,6 +631,13 @@ export async function fetchCodexModels(
 
 /** Constructor dependencies for {@link CodexAdapter}. */
 export interface CodexAdapterOptions {
+  /** Only Responses POST bodies are eligible; never compress catalog or token requests. */
+  requestZstd?: boolean
+  transport?: CodexTransport
+  nativeCompact?: boolean
+  metrics?: CodexMetrics
+  /** Optional transport factory for offline protocol tests. */
+  openSocket?: OpenCodexSocket
   /** Catalog compatibility version; defaults to the verified stable CLI version. */
   clientVersion?: string
   /** Automatic lookup used only when no explicit compatibility version is set. */
@@ -722,39 +732,9 @@ function normalizeCodexCallIds(input: ResponsesRequestInput['input']): Responses
 }
 
 /** Text marking a repaired tool output as an unknown outcome; the model must verify before retrying. */
-export const CODEX_UNKNOWN_TOOL_OUTCOME = 'The tool call has no recorded result. Its outcome is unknown; verify external state before retrying any operation that may have side effects.'
+export const CODEX_UNKNOWN_TOOL_OUTCOME = UNKNOWN_TOOL_OUTCOME
 
-/**
- * Reconcile one Responses input's tool-call pairing after id normalization:
- * every `function_call` gets an output and every `function_call_output`
- * matches a call. Missing outputs become error-style outputs whose text marks
- * the outcome unknown; orphan outputs are dropped. Duplicate calls of one id
- * receive exactly one repair output. The request is local repair only: the
- * durable history stays authoritative and unchanged.
- * @param input - normalized Responses input items.
- * @returns the same array when already balanced, otherwise a repaired array.
- */
-export function reconcileResponsesToolCalls(input: ResponsesRequestInput['input']): ResponsesRequestInput['input'] {
-  const calls = new Set<string>()
-  const outputs = new Set<string>()
-  for (const item of input) {
-    if (item.type === 'function_call' && typeof item.call_id === 'string') calls.add(item.call_id)
-    else if (item.type === 'function_call_output' && typeof item.call_id === 'string') outputs.add(item.call_id)
-  }
-  const missing = new Set([...calls].filter(callId => !outputs.has(callId)))
-  if (missing.size === 0 && [...outputs].every(callId => calls.has(callId))) return input
-  const balanced: ResponsesRequestInput['input'] = []
-  for (const item of input) {
-    if (item.type === 'function_call_output' && (typeof item.call_id !== 'string' || !calls.has(item.call_id))) {
-      continue
-    }
-    balanced.push(item)
-    if (item.type === 'function_call' && typeof item.call_id === 'string' && missing.delete(item.call_id)) {
-      balanced.push({ type: 'function_call_output', call_id: item.call_id, output: CODEX_UNKNOWN_TOOL_OUTCOME })
-    }
-  }
-  return balanced
-}
+export { reconcileResponsesToolCalls }
 
 /**
  * Match the Codex CLI's subscription request: `persistent` stays in the picker
@@ -776,7 +756,7 @@ export function codexRequestBody(
   options: GenerateOptions,
   resolved: ResponsesRequestInput,
   fast: boolean,
-): Record<string, unknown> {
+): CodexBody {
   return {
     model: options.model,
     instructions: resolved.instructions ?? DEFAULT_CODEX_INSTRUCTIONS,
@@ -802,10 +782,8 @@ export function codexRequestBody(
 export function projectCodexMessages(messages: readonly Message[]): Message[] {
   return messages.map((message) => {
     if (String(message.role) !== 'tool') return message
-    const current = message as Message & { toolCallId?: string; isError?: boolean }
-    const callId = current.toolCallId
-      ?? (current.source?.kind === 'tool' ? String(current.source.callId) : undefined)
-    if (callId === undefined) throw new LlmError('Codex tool result has no call id', 'INVALID_REQUEST')
+    const callId = toolMessageCallId(message)
+    if (!callId.trim()) throw new LlmError('Codex tool result has no call id', 'INVALID_REQUEST')
     return {
       ...message.id === undefined ? {} : { id: message.id },
       role: 'user',
@@ -814,15 +792,45 @@ export function projectCodexMessages(messages: readonly Message[]): Message[] {
         type: 'tool-result',
         toolCallId: ToolCallId(callId),
         content: [...message.content],
-        ...current.isError === undefined ? {} : { isError: current.isError },
+        ...message.isError === undefined ? {} : { isError: message.isError },
       }],
     }
   })
 }
 
+/** Compression is optional on older or vendor-built Node runtimes. */
+async function compressCodexRequest(json: string): Promise<Uint8Array<ArrayBuffer> | undefined> {
+  if (typeof zlib.zstdCompress !== 'function') return
+  const bytes = Buffer.byteLength(json)
+  if (bytes < 16 * 1024) return
+  try {
+    const compressed = await new Promise<Buffer>((resolve, reject) => {
+      zlib.zstdCompress(json, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 } },
+        (err, result) => err ? reject(err) : resolve(result))
+    })
+    if (compressed.byteLength < bytes) return new Uint8Array(compressed)
+  } catch {
+    // No network I/O has occurred. Send the original JSON instead.
+  }
+}
+
+/** Deliberately retain only the failing stage, not the private request or response. */
+class CompactTransportError extends Error {
+  constructor(stage: 'send' | 'read') { super(stage) }
+}
+
+function compactFailure(error: unknown, stage: 'send' | 'read', signal: AbortSignal): never {
+  signal.throwIfAborted()
+  if (error instanceof LlmError && (error.code !== 'TRANSPORT' || error.failure.status !== undefined
+    || error.failure.providerRetryAfterMs !== undefined)) throw error
+  if (error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError')) throw error
+  throw new CompactTransportError(stage)
+}
+
 /** Codex wire adapter: one instance serves the `codex` provider route. */
 export class CodexAdapter extends LlmAdapter {
   private readonly catalog: ModelCatalogCache
+  private readonly sockets: CodexSockets
   /** In-memory catalogs for non-default accounts (the persisted cache is the default's). */
   private readonly accountCatalogs = new Map<string, ModelCatalogCache>()
   private accountCatalogsInvalidated = false
@@ -833,8 +841,17 @@ export class CodexAdapter extends LlmAdapter {
   constructor(private readonly options: CodexAdapterOptions) {
     super()
     codexClientVersion(options.clientVersion)
+    // The turn registry also covers the two HTTP calls of a native checkpoint.
+    this.sockets = new CodexSockets(options.transport === 'websocket-cached', options.openSocket, options.metrics)
     this.catalog = new ModelCatalogCache(options.catalogStore, undefined, options.onCatalogChanged)
   }
+
+  clearConnections(account?: string, cause?: 'expired'): void { this.sockets.clear(account, cause) }
+  diagnostics() {
+    return this.options.metrics?.diagnostics(this.options.transport ?? 'sse', this.options.requestZstd === true,
+      this.options.nativeCompact === true, this.sockets.state())
+  }
+  dispose(): void { this.sockets.dispose() }
 
   /** Discovery fetcher: resolves the session through the refresh-aware path. */
   private async fetchCatalog(account?: string, signal?: AbortSignal): Promise<DiscoveredModel[]> {
@@ -1114,50 +1131,193 @@ export class CodexAdapter extends LlmAdapter {
   }
 
   private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
-    const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
+    const websocket = this.options.transport === 'websocket' || this.options.transport === 'websocket-cached'
+    const turn = this.sockets.beginTurn(account, options.signal)
+    const watchdog = idleWatchdog(turn.signal, this.options.streamIdleTimeoutMs)
+    let attempt: CodexAttempt | undefined
+    const abortTurn = () => {
+      // A paused SSE reader may never enter finally. The socket path owns its own attempt.
+      attempt?.end(false)
+      turn.stop()
+    }
+    watchdog.signal.addEventListener('abort', abortTurn, { once: true })
+    let privateInput = false
+    let onSocket = false
+    let phase = 'compact'
     try {
-      let session = await this.options.tokens.session(account)
-      let response = await this.request(options, session, watchdog.signal)
-      if (response.status === 401) {
-        // One forced refresh + retry on an unexpired-but-rejected token.
-        session = await this.options.tokens.session(account, true)
-        response = await this.request(options, session, watchdog.signal)
+      const { signal } = watchdog
+      signal.throwIfAborted()
+      account ??= await withAbortSignal(() => this.options.tokens.defaultAccount(), signal)
+      let session = await withAbortSignal(() => this.options.tokens.session(account), signal)
+      signal.throwIfAborted()
+      const modalities = this.options.models.find(entry => entry.id === options.model)?.inputModalities ?? CODEX_MODALITIES
+      const history = projectCodexMessages(options.messages)
+      const speed = this.options.speedFor
+      const fast = speed !== undefined && await withAbortSignal(async () => speed(options.sessionId, options.model), signal)
+      const last = history.at(-1)
+      const directive = this.options.nativeCompact === true && options.purpose === 'compaction'
+        && last?.role === 'user' && last.source?.kind !== 'tool' && last.toolCallId === undefined && last.tool_call_id === undefined
+        && last.content.length === 1 && last.content[0].type === 'text'
+        ? last.content[0].text : undefined
+      // Flush deferred tool images before the directive, never after it.
+      const messages = await resolveImages(projectToolHistory(directive ? history.slice(0, -1) : history),
+        this.options.resolveAttachments?.(), signal, undefined, undefined, !modalities.includes('image'))
+      const resolved = toResponsesInput(messages, options.system)
+      if (directive) resolved.input.push(...toResponsesInput(history.slice(-1)).input)
+      const body = codexRequestBody(options, resolved, fast)
+      const requestId = deterministicSessionId(options.sessionId)
+      const headersFor = (credentials: CodexSession) => ({
+        'authorization': `Bearer ${credentials.accessToken}`,
+        'chatgpt-account-id': credentials.accountId,
+        'originator': 'codex_cli_rs',
+        'session-id': requestId,
+        ...attributionHeaders(),
+      })
+      signal.throwIfAborted()
+      if (websocket && options.sessionId && options.purpose === undefined) {
+        onSocket = true
+        const served = yield* this.sockets.stream(CODEX_API_URL, account, headersFor(session), body, watchdog)
+        if (served) return
+        onSocket = false
+        signal.throwIfAborted()
       }
-      if (!response.ok) {
-        throw await httpLlmError(response, 'codex API', {
-          rateLimitReset: codexRateLimitReset,
-          ...this.options.onWarn === undefined ? {} : { onWarn: this.options.onWarn },
-        })
+      const discard = async (response: Response) => {
+        attempt?.end(false)
+        await response.body?.cancel().catch(() => {})
+        signal.throwIfAborted()
       }
+      let refreshed = false
+      const post = async (kind: 'sse' | 'compact', json: string) => {
+        signal.throwIfAborted()
+        const baseline = Buffer.byteLength(json)
+        const send = (compressed?: Uint8Array<ArrayBuffer>) => {
+          signal.throwIfAborted()
+          attempt = this.options.metrics?.begin(kind, compressed?.byteLength ?? baseline, baseline, false, { zstd: !!compressed })
+          return proxiedFetch(CODEX_API_URL, {
+            method: 'POST', body: compressed ?? json, signal,
+            headers: {
+              ...headersFor(session), 'content-type': 'application/json',
+              accept: 'text/event-stream',
+              ...kind === 'compact' ? { 'x-codex-beta-features': 'remote_compaction_v2' } : {},
+              ...compressed ? { 'content-encoding': 'zstd' } : {},
+            },
+          }).catch((error: unknown) => {
+            // Only the optional preflight can fail open, never a token refresh.
+            if (kind !== 'compact') throw error
+            return compactFailure(error, 'send', signal)
+          })
+        }
+        const compressed = kind === 'sse' && !refreshed && this.options.requestZstd === true
+          ? await compressCodexRequest(json) : undefined
+        let response = await send(compressed)
+        if (compressed && response.status === 415) {
+          this.options.metrics?.event('zstdRejected', { status: 415 })
+          await discard(response)
+          response = await send()
+        }
+        if (response.status === 401 && !refreshed) {
+          await discard(response)
+          this.options.metrics?.event('refresh', { status: 401 })
+          const next = await withAbortSignal(() => this.options.tokens.session(account, true), signal)
+          signal.throwIfAborted()
+          // A shared workspace can contain more than one ChatGPT user.
+          if (next.accountId !== session.accountId || (privateInput && accountKeyOf('codex', next) !== accountKeyOf('codex', session))) {
+            throw new LlmError('Codex account changed during refresh', 'ABORTED')
+          }
+          session = next
+          refreshed = true
+          response = await send()
+        }
+        signal.throwIfAborted()
+        watchdog.pulse()
+        return response
+      }
+      const failure = (response: Response) => httpLlmError(response, 'codex API', {
+        rateLimitReset: codexRateLimitReset,
+        ...privateInput || !this.options.onWarn ? {} : { onWarn: this.options.onWarn },
+      })
+      let summary = body
+      let extra: TokenUsage | undefined
+      const fallback = (reason: string) => {
+        signal.throwIfAborted()
+        this.options.metrics?.compactFallback()
+        try { this.options.onWarn?.(`Codex Compact unavailable (${reason}); using the original checkpoint request`) }
+        catch { /* a diagnostic sink must not prevent the ordinary summary */ }
+      }
+      const compact = directive && compactRequest(body, directive)
+      if (compact) {
+        privateInput = true
+        try {
+          const result = await post('compact', compact)
+          if (result.ok) {
+            const parsed = await readCompact(result, body, watchdog)
+              .catch((error: unknown) => compactFailure(error, 'read', signal))
+            signal.throwIfAborted()
+            extra = parsed?.usage
+            if (extra) attempt?.usage(extra)
+            if (parsed?.input) summary = { ...body, input: parsed.input }
+            attempt?.end(summary !== body)
+            if (summary === body) fallback('invalid or truncated stream')
+          } else if ([400, 404, 405, 415, 422, 501].includes(result.status)) {
+            await discard(result)
+            fallback(`HTTP ${result.status}`)
+          } else throw await failure(result)
+        } catch (error: unknown) {
+          if (!(error instanceof CompactTransportError)) throw error
+          attempt?.end(false)
+          fallback(`TRANSPORT: ${error.message}`)
+        }
+      }
+      phase = summary === body ? 'summary' : 'compacted summary'
+      let response = await post('sse', JSON.stringify(summary))
+      if (summary !== body && (response.status === 400 || response.status === 422)) {
+        // A definitive pre-stream rejection permits exactly one ordinary summary.
+        await discard(response)
+        fallback(`summary HTTP ${response.status}`)
+        phase = 'summary'
+        response = await post('sse', JSON.stringify(body))
+      }
+      if (!response.ok) throw await failure(response)
       if (response.body === null) {
         throw new LlmError('codex API returned no response body', EMPTY_RESPONSE_CODE)
       }
-      yield* streamResponses(response.body, () => { watchdog.pulse() })
+      for await (const chunk of streamResponses(response.body, watchdog.pulse)) {
+        signal.throwIfAborted()
+        if (chunk.type === 'usage') {
+          attempt?.usage(chunk.usage)
+          yield extra ? { type: 'usage', usage: summaryUsage(extra, chunk.usage) } : chunk
+          extra = undefined
+          continue
+        }
+        if (chunk.type === 'finish') {
+          attempt?.end(chunk.reason.kind !== 'error' && chunk.reason.kind !== 'aborted')
+          if (extra) yield { type: 'usage', usage: extra }
+        }
+        yield chunk
+      }
     } catch (error: unknown) {
-      throw mapFetchFailure('codex API', error, watchdog, options.signal)
+      // Credential removal fires before the token manager rejects. Keep this
+      // distinct from user cancellation so the pool may try another account.
+      const reason = turn.signal.reason
+      if (!options.signal?.aborted && reason instanceof LlmError && reason.code === 'INVALID_CREDENTIAL') throw reason
+      const failure = mapFetchFailure('codex API', error, watchdog, turn.signal)
+      // WS closes already have a richer structured record from the socket.
+      if (failure.code !== 'ABORTED' && !(onSocket && failure.code === 'STREAM_CLOSED')) {
+        const status = failure.failure.status
+        this.options.metrics?.event('failure', { code: failure.code, ...status === undefined ? {} : { status } })
+      }
+      if (!privateInput) throw failure
+      // Error bodies and parse exceptions may echo private compaction items.
+      const { status, providerRetryAfterMs } = failure.failure
+      throw llmErrorFromFailure({ message: `Codex checkpoint failed (${failure.code}, ${phase})`, code: failure.code,
+        ...status === undefined ? {} : { status },
+        ...providerRetryAfterMs === undefined ? {} : { providerRetryAfterMs },
+      })
     } finally {
+      attempt?.end(false)
+      watchdog.signal.removeEventListener('abort', abortTurn)
       watchdog.stop()
+      turn.stop()
     }
-  }
-
-  private async request(options: GenerateOptions, session: CodexSession, signal: AbortSignal): Promise<Response> {
-    const messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal)
-    const fast = this.options.speedFor !== undefined
-      && await this.options.speedFor(options.sessionId, options.model)
-    const body = codexRequestBody(options, toResponsesInput(messages, options.system), fast)
-    return proxiedFetch(CODEX_API_URL, {
-      method: 'POST',
-      headers: {
-        'authorization': `Bearer ${session.accessToken}`,
-        'chatgpt-account-id': session.accountId,
-        'originator': 'codex_cli_rs',
-        'session-id': deterministicSessionId(options.sessionId),
-        'accept': 'text/event-stream',
-        'content-type': 'application/json',
-        ...attributionHeaders(),
-      },
-      body: JSON.stringify(body),
-      signal,
-    })
   }
 }

@@ -157,6 +157,12 @@ async function listen(handler: RequestListener, spec: ListenSpec): Promise<Bound
  */
 export class OAuthFlowManager {
   private attempts = new Map<string, OAuthAttempt>()
+  private starting = new Map<string, symbol>()
+
+  cancel(provider: string): void {
+    this.starting.delete(provider)
+    this.attempts.get(provider)?.cancel()
+  }
 
   /**
    * Whether a login attempt is running for one provider.
@@ -164,7 +170,7 @@ export class OAuthFlowManager {
    * @returns true while an attempt is waiting for its code.
    */
   isBusy(provider: string): boolean {
-    return this.attempts.has(provider)
+    return this.starting.has(provider) || this.attempts.has(provider)
   }
 
   /**
@@ -185,7 +191,7 @@ export class OAuthFlowManager {
    * @throws when an attempt is already running or no callback port is free.
    */
   async start(provider: string, spec: FlowSpec): Promise<OAuthAttempt> {
-    if (this.attempts.has(provider)) {
+    if (this.isBusy(provider)) {
       throw new Error(`a ${provider} login attempt is already in progress`)
     }
     const input: AuthorizeInput = {
@@ -202,6 +208,8 @@ export class OAuthFlowManager {
       resolveCode = resolve
       rejectCode = reject
     })
+    // Cancellation can race the hand-off to waitCode().
+    void codePromise.catch(() => {})
 
     let settled = false
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -252,14 +260,29 @@ export class OAuthFlowManager {
         server.close()
         server.closeAllConnections()
       }
-      this.attempts.delete(provider)
+      if (this.attempts.get(provider)?.state === input.state) this.attempts.delete(provider)
       if (error !== undefined) rejectCode(error)
       else if (code !== undefined) resolveCode(code)
     }
 
-    const bound = await listen(handler, spec.listen)
-    servers = bound.servers
-    input.redirectUri = `http://${spec.listen.host}:${bound.port}${spec.callbackPath}`
+    const ticket = Symbol(provider)
+    this.starting.set(provider, ticket)
+    let authorizeUrl: string
+    try {
+      const bound = await listen(handler, spec.listen)
+      servers = bound.servers
+      if (this.starting.get(provider) !== ticket || settled) throw new Error('login cancelled')
+      input.redirectUri = `http://${spec.listen.host}:${bound.port}${spec.callbackPath}`
+      authorizeUrl = spec.buildAuthorizeUrl(input)
+    } catch (error) {
+      for (const server of servers) {
+        server.close()
+        server.closeAllConnections()
+      }
+      throw error
+    } finally {
+      if (this.starting.get(provider) === ticket) this.starting.delete(provider)
+    }
 
     timer = setTimeout(() => {
       settle(new Error(`login timed out after ${Math.round(timeoutMs / 1000)}s`))
@@ -267,7 +290,7 @@ export class OAuthFlowManager {
     timer.unref()
 
     const attempt: OAuthAttempt = {
-      authorizeUrl: spec.buildAuthorizeUrl(input),
+      authorizeUrl,
       redirectUri: input.redirectUri,
       pkce: input.pkce,
       state: input.state,

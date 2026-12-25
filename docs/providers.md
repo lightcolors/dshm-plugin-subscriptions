@@ -6,6 +6,14 @@ Per-provider authentication, upstream endpoints, wire quirks, and advanced optio
 
 ---
 
+## History when switching models
+
+The adapter projects history per request without rewriting the saved conversation. It keeps portable text, tool records and supported images, but does not replay another model's private reasoning or signatures. Account-bound replay must also match the original account. Older direct Kimi / GLM histories without an account marker can only be checked against provider and model. Start a new conversation if accounts need completely separate histories.
+
+Tool results are paired within the same assistant turn. A reused ID in a later turn receives a request-local alias shared by the call and its result. If several parallel calls in one turn share an ID, all their outcomes are marked unknown rather than guessed from arrival order. An unknown outcome is not proof of failure; check external state before repeating side effects. When a model is known to accept text only, images in user messages and tool results become text placeholders; the original attachments are unchanged.
+
+**Scope**: these isolation rules apply only to requests sent by this plugin. Switching back to built-in DeepSeek uses the host adapter. In an offline probe of DSH `0.3.0-rc.4+dshm.50`, foreign reasoning text still present in the supplied history could be serialized as `thinking` even after replay signatures were removed. For strict separation start a fresh session and copy only the intended public text. With `DSH_INSTALL_DIR` set, run `node scripts/manual/check-deepseek-switch.mjs` to check the host using synthetic messages and intercepted requests.
+
 ## ChatGPT (Codex)
 
 ### Auth and account identity
@@ -17,6 +25,8 @@ Per-provider authentication, upstream endpoints, wire quirks, and advanced optio
 ### Endpoints and catalog version lookup
 
 - **Responses stream**: `https://chatgpt.com/backend-api/codex/responses` (stream-only, `store: false`, `include: ["reasoning.encrypted_content"]`, `prompt_cache_key: sessionId`, deterministic `session-id` header).
+- **Optional transports**: SSE by default. `codexTransport` enables `wss://` on the same path with optional incremental input; `codexRequestZstd` affects HTTP POST only. See [Codex transport options](./configuration-and-storage.md#codex-transport-options).
+- **Native precompaction**: the Responses stream uses `compaction_trigger` only with `codexNativeCompact` enabled for host summary requests. The resulting text checkpoint remains portable. See [native compaction and statistics](./configuration-and-storage.md#codex-native-compaction-and-statistics).
 - **Model catalog**: `https://chatgpt.com/backend-api/codex/models?client_version=<version>`. Hidden entries (`visibility` of `hide` or `none`) are dropped and results are sorted by `priority`.
 - **Automatic `client_version` lookup**: Because the backend gates visible models on `client_version`, `CodexClientVersionCache` lazily queries `https://registry.npmjs.org/@openai%2fcodex/latest` (unauthenticated, 5s timeout, 6h success TTL / 5m failure TTL, floored at bundled `0.153.4`, never downgrading). Setting `codexClientVersion` in plugin config overrides the lookup.
 - **Happy Eyeballs connect timeout floor**: On startup, `src/http.ts` raises Node's `net.autoSelectFamilyAttemptTimeout` to at least `1500` ms (`MIN_CONNECT_ATTEMPT_TIMEOUT_MS`, restored on plugin dispose) so dual-stack TCP handshakes to Cloudflare-fronted hosts (`registry.npmjs.org`, `chatgpt.com`) do not fail at Node's 250 ms default on higher-latency links.
@@ -156,12 +166,15 @@ To use a custom client, supply the ID and secret in the same layer. The plugin c
 | Model | Reasoning levels | Default |
 | --- | --- | --- |
 | Gemini 4 Hydrogen | low, medium, high, xhigh | high |
+| Gemini Helium (`gemini-helium`) | minimal, low, medium, high, xhigh | high |
 | Gemini 4 Neon | low, medium, high, xhigh | high |
 | Gemini 4 Carbon | low, medium, high | medium |
 | Gemini 3.5 Flash-Lite | minimal, low, medium, high | low |
 | Gemini Flash-Lite (Latest) | minimal, low, medium, high | low |
 
 The built-in catalog is fixed. Override it with `models.google-ai-ultra`.
+
+For HTTP 400, a recognized field violation shows a safe path prefix such as `tools[2].parameters` (zero-based). Hints inferred from text alone are not a diagnosis. The plugin does not echo the raw error, tool property names or request content, or automatically replay the request without tools or images.
 
 ---
 

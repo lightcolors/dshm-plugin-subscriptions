@@ -5,6 +5,7 @@ import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import type { GoogleAiUltraSession } from '../auth/store.js'
 import { proxiedFetch } from '../http.js'
 import { GoogleInteractionsStream, googleInteractionsRequest } from '../translate/google-ai-ultra.js'
+import { projectToolHistory } from '../translate/history.js'
 import { resolveImages } from '../translate/resolved.js'
 import { parseSse } from '../translate/sse.js'
 import type { AccountAwareAdapter, AccountTokenManager } from './accounts.js'
@@ -112,10 +113,13 @@ export class GoogleAiUltraAdapter extends LlmAdapter implements AccountAwareAdap
     let rpmRetries = 0
     let transientRetries = 0
     try {
-      const messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal)
+      const messages = await resolveImages(
+        projectToolHistory(options.messages), this.options.resolveAttachments?.(), signal, undefined, undefined, info.inputModalities?.includes('image') === false,
+      )
       const body = JSON.stringify(googleInteractionsRequest(options, messages, info.defaultMaxTokens))
       session = await withAbortSignal(() => tokens.session(key), signal)
       for (;;) {
+        signal.throwIfAborted()
         const cooldown = this.cooldowns.active(key)
         if (cooldown) throw googleAiUltraLlmError(cooldown)
         let emitted = false
@@ -141,6 +145,7 @@ export class GoogleAiUltraAdapter extends LlmAdapter implements AccountAwareAdap
               throw new LlmError('Google AI Ultra returned a malformed stream event', 'TRANSPORT')
             }
             for (const chunk of stream.push(payload, frame.event)) {
+              signal.throwIfAborted()
               emitted = true
               yield chunk
             }
@@ -165,7 +170,10 @@ export class GoogleAiUltraAdapter extends LlmAdapter implements AccountAwareAdap
               rpmRetries++
               ms = (decision.waitSeconds ?? 15) * 1000 + Math.random() * 2000
             } else if (decision.kind === 'transient' && transientRetries < 2) {
-              ms = 2000 * 2 ** transientRetries++
+              // Hand long waits to the caller or pool. Never truncate a gateway's
+              // deadline to the local backoff and send before it has elapsed.
+              const wait = decision.waitSeconds ?? 0
+              if (wait <= 30) ms = Math.max(Math.ceil(wait * 1000), 2000 * 2 ** transientRetries++)
             }
             if (ms !== undefined) {
               watchdog.pause()

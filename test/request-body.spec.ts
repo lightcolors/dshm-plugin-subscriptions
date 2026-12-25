@@ -7,13 +7,16 @@
 
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import * as zlib from 'node:zlib'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { MessageId } from '@deepseek-ai/dsh-llm'
 import { codexRequestBody, CodexAdapter, CODEX_API_URL } from '../src/providers/codex.js'
+import { CodexMetrics } from '../src/providers/codex-metrics.js'
 import { grokRequestBody, GrokAdapter, GROK_API_URL } from '../src/providers/grok.js'
 import { copilotResponsesRequestBody } from '../src/providers/copilot.js'
 import { AccountTokenManager } from '../src/providers/accounts.js'
 import { toResponsesInput } from '../src/translate/responses.js'
+import { isolatedProxyHome } from './isolated-proxy-home.js'
 
 const TOOL = {
   name: 'echo',
@@ -114,8 +117,116 @@ test('codex: tool controls and orphan-call repair coexist for every tools shape'
   }
 })
 
+const zstdAvailable = typeof zlib.zstdCompress === 'function' && typeof zlib.zstdDecompressSync === 'function'
+const largePrompt = '压缩验证 '.repeat(4096)
+
+function codexFixture(requestZstd?: boolean, metrics = new CodexMetrics()) {
+  const session = { accessToken: 'synthetic', refreshToken: 'fixture', expiresAt: Date.now() + 3_600_000, accountId: 'test' }
+  const tokens = new AccountTokenManager({
+    provider: 'codex', displayName: 'Test',
+    makeOptions: () => ({ preemptMs: 0, refresh: async () => ({ ...session, accessToken: 'new' }), isPermanent: () => false }),
+    io: {
+      list: async () => [{ key: 'acct', session }], get: async () => session,
+      save: async () => {}, remove: async () => {},
+    },
+  })
+  const adapter = new CodexAdapter({
+    models: [{ id: 'test-model' }], tokens, discovery: false, streamIdleTimeoutMs: 5000, metrics,
+    ...(requestZstd === undefined ? {} : { requestZstd }),
+  })
+  return async (system = largePrompt, signal?: AbortSignal) => {
+    const req = { ...options([TOOL]), model: 'test-model', provider: 'codex', system, ...(signal ? { signal } : {}) }
+    let finish: string | undefined
+    for await (const chunk of adapter.stream(req)) if (chunk.type === 'finish') finish = chunk.reason.kind
+    assert.equal(finish, 'stop')
+  }
+}
+
+const codexDone = () => new Response('data: {"type":"response.output_text.delta","delta":"ok"}\n\n'
+  + 'data: {"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}\n\ndata: [DONE]\n\n')
+
+test('Codex sends plain JSON by default and for small requests', async t => {
+  await isolatedProxyHome(t)
+  const bodies: string[] = []
+  t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(new Headers(init?.headers).has('content-encoding'), false)
+    assert.equal(typeof init?.body, 'string')
+    bodies.push(JSON.parse(String(init?.body)).instructions)
+    return codexDone()
+  })
+  await codexFixture()()
+  await codexFixture(true)('short')
+  if (!zstdAvailable) await codexFixture(true)()
+  assert.deepEqual(bodies, zstdAvailable ? [largePrompt, 'short'] : [largePrompt, 'short', largePrompt])
+})
+
+test('Codex Zstd preserves JSON, SSE and request identity across a single 415 fallback', { skip: !zstdAvailable }, async t => {
+  await isolatedProxyHome(t)
+  const calls: RequestInit[] = []
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL, init: RequestInit) => {
+    assert.equal(url, CODEX_API_URL)
+    calls.push(init)
+    return calls.length === 1 ? new Response('unsupported encoding', { status: 415 }) : codexDone()
+  })
+  const metrics = new CodexMetrics()
+  await codexFixture(true, metrics)()
+  assert.equal(calls.length, 2)
+  const [compressed, plain] = calls
+  const headers = new Headers(compressed.headers)
+  assert.equal(headers.get('accept'), 'text/event-stream')
+  assert.equal(headers.get('content-encoding'), 'zstd')
+  const plainHeaders = new Headers(plain.headers)
+  assert.equal(plainHeaders.has('content-encoding'), false)
+  headers.delete('content-encoding')
+  headers.forEach((value, key) => assert.equal(plainHeaders.get(key), value))
+  assert.equal(compressed.signal, plain.signal)
+  assert.ok(compressed.body instanceof Uint8Array)
+  const totals = metrics.snapshot()
+  assert.equal(totals.baselineBytes, 2 * Buffer.byteLength(String(plain.body)))
+  assert.equal(totals.sentBytes, compressed.body.byteLength + Buffer.byteLength(String(plain.body)))
+  assert.deepEqual([totals.requests, totals.failed, totals.usageReports], [2, 1, 1])
+  assert.ok(typeof plain.body === 'string')
+  assert.ok(compressed.body.byteLength < Buffer.byteLength(plain.body))
+  assert.equal(zlib.zstdDecompressSync(compressed.body).toString(), plain.body)
+  assert.equal(JSON.parse(plain.body).instructions, largePrompt)
+})
+
+test('Codex Zstd never loops on 415 or blindly retries other failures', { skip: !zstdAvailable }, async t => {
+  await isolatedProxyHome(t)
+  let encodings: (string | null)[] = []
+  let mode = ''
+  const controller = new AbortController()
+  t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init?: RequestInit) => {
+    encodings.push(new Headers(init?.headers).get('content-encoding'))
+    if (mode === 'disconnect') throw new Error('connection lost')
+    if (mode === 'truncated') return new Response('data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
+    if (mode === 'cancel') controller.abort()
+    return new Response('{}', { status: mode === '400' ? 400 : 415 })
+  })
+  for (mode of ['400', 'disconnect', 'truncated', '415', 'cancel']) {
+    encodings = []
+    const expected = mode === 'disconnect' ? 'TRANSPORT' : mode === 'cancel' ? 'ABORTED'
+      : mode === 'truncated' ? 'STREAM_CLOSED' : `HTTP_${mode}`
+    await assert.rejects(codexFixture(true)(largePrompt, controller.signal), { code: expected })
+    assert.deepEqual(encodings, mode === '415' ? ['zstd', null] : ['zstd'])
+  }
+})
+
+test('Codex Zstd falls back only once even when authorization is refreshed', { skip: !zstdAvailable }, async t => {
+  await isolatedProxyHome(t)
+  const calls: [string | null, string | null][] = []
+  t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers)
+    calls.push([headers.get('authorization'), headers.get('content-encoding')])
+    return calls.length < 3 ? new Response(null, { status: calls.length === 1 ? 415 : 401 }) : codexDone()
+  })
+  await codexFixture(true)()
+  assert.deepEqual(calls, [['Bearer synthetic', 'zstd'], ['Bearer synthetic', null], ['Bearer new', null]])
+})
+
 for (const provider of ['codex', 'grok'] as const) {
   test(`${provider}: stream dispatches all three tool shapes and preserves non-tool fields`, async (t) => {
+    await isolatedProxyHome(t)
     const session = {
       accessToken: 'synthetic-access', refreshToken: 'synthetic-refresh',
       expiresAt: Date.now() + 3_600_000, accountId: 'synthetic-account',

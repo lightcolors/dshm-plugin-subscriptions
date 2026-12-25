@@ -157,7 +157,9 @@ const glmSession: GlmSession = {
   account: 'me@example.com',
 }
 
-test('glm usage: credit windows, plan, and available reset cards', async () => {
+test('glm usage: credit windows, plan, and available reset cards', async t => {
+  // Check availability relative to the sample response, not the test runner's date.
+  t.mock.method(Date, 'now', () => Date.parse('2026-12-19T12:00:00+08:00'))
   const { fetchFn, headers, redirects } = stubFetch({
     [GLM_LIMIT]: [{
       status: 200,
@@ -182,6 +184,7 @@ test('glm usage: credit windows, plan, and available reset cards', async () => {
           fiveHourResets: [
             { recordId: 11, resetType: 'FIVE_HOUR', expireTime: '2026-12-20 23:59:59', available: true },
             { recordId: 12, resetType: 'FIVE_HOUR', expireTime: '2026-12-20 23:59:59', status: 'consumed' },
+            { recordId: 13, resetType: 'FIVE_HOUR', expireTime: '2026-12-18 23:59:59', available: true },
           ],
           weekResets: [{ id: 21, expireTime: '2026-12-25 23:59:59' }],
         },

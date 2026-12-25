@@ -57,6 +57,24 @@ for (const withUsage of [false, true]) test(`pool handles terminal failure befor
   assert.ok(chunks.some(chunk => chunk.type === 'text-delta' && chunk.text === 'hi'))
 })
 
+test('pool stops before buffered first content when cancelled during leading usage', async () => {
+  let released = false
+  const adapter = new FakeAdapter(async function* () {
+    try {
+      yield { type: 'usage', usage: { inputTokens: 2, outputTokens: 1 } }
+      yield* serveOk()
+    } finally { released = true }
+  })
+  const { pool } = makePool({ codex: adapter })
+  const controller = new AbortController()
+  const it = pool.stream({ ...OPTIONS, signal: controller.signal })[Symbol.asyncIterator]()
+  assert.equal((await it.next()).value?.type, 'usage')
+  controller.abort()
+  await assert.rejects(it.next(), { name: 'AbortError' })
+  assert.equal(released, true)
+  assert.deepEqual(adapter.accounts, ['a1'])
+})
+
 test('pool preserves external terminal failure code and provider facts', async () => {
   const adapter = new FakeAdapter(async function* () {
     yield { type: 'finish', reason: { kind: 'error', failure: {
@@ -470,7 +488,7 @@ test('select: a quota park the usage snapshot contradicts is released, not waite
   health.markUnavailable(accountKey('codex', 'a1'), 45 * 3_600_000, 'RATE_LIMIT')
   await collect(pool.stream(OPTIONS))
   assert.equal(health.isMemberAvailable('codex', 'a1', 'm'), true, 'the contradicted record was dropped')
-  assert.ok(warnings.some(w => w.includes('released') && w.includes('a1')), 'the release is reported')
+  assert.ok(warnings.some(w => w.includes('released codex member') && !w.includes('a1')), 'release omits the account')
 })
 
 test('select: once released, a contradicted account rejoins failover', async () => {
@@ -1319,7 +1337,7 @@ test('stream: an exhausted pool throws RATE_LIMIT with the earliest recovery hin
     serveFail(new LlmError(account, 'RATE_LIMIT', {
       providerRetryAfterMs: account === 'a1' ? 42_000 : 90_000,
     })))
-  const { pool } = makePool({ codex })
+  const { pool, warnings } = makePool({ codex })
   await assert.rejects(
     collect(pool.stream(OPTIONS)),
     (error: unknown) => {
@@ -1332,6 +1350,9 @@ test('stream: an exhausted pool throws RATE_LIMIT with the earliest recovery hin
       return true
     },
   )
+  assert.equal(warnings.length, 2)
+  assert.equal(warnings[0], 'pool: codex failed before any output (RATE_LIMIT); trying the next member')
+  assert.match(warnings[1], /^pool exhausted: 2 of 2 member\(s\) tried \(RATE_LIMIT\) recovers in \d+s$/)
 })
 
 test('Google pool skips exhausted accounts across models and preserves monthly allowance guidance', async t => {
@@ -1410,7 +1431,7 @@ test('stream: a transport failure on a single-member pool is reported as TRANSPO
   )
   assert.equal(health.isMemberAvailable('codex', 'only', 'm'), true, 'a transport blip records no cooldown')
   assert.ok(
-    warnings.some(message => message === 'pool "m": codex/only/m failed (TRANSPORT: codex API request failed: ECONNRESET)'),
+    warnings.some(message => message === 'pool: codex failed (TRANSPORT)'),
     'the attempt is still logged',
   )
 })
@@ -1478,7 +1499,7 @@ test('stream: a single-member pool rethrows the member\'s own error, not the poo
     },
   )
   assert.ok(
-    warnings.some(message => message === 'pool "m": codex/only/m failed (SERVER: upstream overloaded)'),
+    warnings.some(message => message === 'pool: codex failed (SERVER HTTP 503)'),
     'the attempt is still logged for diagnostics',
   )
 })
@@ -1598,7 +1619,7 @@ test('resolveModel skips a member that fails to resolve and warns once', async (
   const resolved = await pool.resolveModel('codex', 'smart')
   assert.equal(resolved.context?.contextWindow, 200_000)
   await pool.resolveModel('codex', 'smart')
-  assert.equal(warnings.filter(message => message.includes('failed to resolve')).length, 1)
+  assert.deepEqual(warnings, ['pool: claude member failed to resolve (AUTH); excluding it'])
 })
 
 test('resolveModel throws NO_ADAPTER only when every member fails to resolve', async () => {

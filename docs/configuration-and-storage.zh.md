@@ -18,6 +18,9 @@
     # glm:
     #   station: bigmodel
     # codexClientVersion: '0.153.4'
+    # codexRequestZstd: true
+    # codexTransport: websocket-cached
+    # codexNativeCompact: true
     streamIdleTimeoutMs: 300000
     claudePromptCacheTtl: 5m
     claudeDeferTools: []
@@ -50,9 +53,45 @@
 | `providers` | `('codex' \| 'claude' \| 'grok' \| 'copilot' \| 'google-ai-ultra' \| 'kimi' \| 'glm' \| 'qwen')[]` | 全部八个 | 要注册的 provider 路由子集。 |
 | `glm.station` | `'bigmodel' \| 'zai'` | `'bigmodel'` | 为新登录选择国内或国际站。已保存账号的推理、模型目录和额度仍使用原站点。 |
 | `codexClientVersion` | `string` | 自动查询（npm `@openai/codex` 最新稳定版，兜底 `0.153.4`） | 显式指定发送给 Codex `/models` 目录接口的 `client_version`。配置后优先使用该值并关闭自动 npm 查询；修改后需重启 DSH 生效。 |
+| `codexRequestZstd` | `boolean` | `false` | 实验性选项，仅压缩不小于 16 KiB 的 Codex Responses HTTP POST 请求。运行时不支持、压缩失败或没有变小时发送原始 JSON；压缩请求收到 HTTP 415 时改用原始 JSON 重发一次。不压缩 WebSocket 帧，不改变登录、模型目录或 token 用量。 |
+| `codexTransport` | `'sse' \| 'websocket' \| 'websocket-cached'` | `'sse'` | 实验性选项。`sse` 保持原有 HTTP 流式请求；`websocket` 复用连接但每轮发送完整输入；`websocket-cached` 在满足条件时只发送新增输入。 |
+| `codexNativeCompact` | `boolean` | `false` | 实验性选项。仅当宿主把摘要请求路由到 Codex 时，先调用原生 Compact，再生成可跨模型使用的文本检查点。通常多一次请求，可能增加延迟和用量。 |
 | `streamIdleTimeoutMs` | `number`（≥ `1`） | `300000`（5 分钟） | 单次流式读取等待期间允许的最长空闲时间（毫秒）。 |
 | `claudePromptCacheTtl` | `'5m' \| '1h'` | `'5m'` | Claude 主对话的默认 Anthropic 提示缓存时长。可在 **设置 → 订阅 → Claude → 管理** 中免重启覆盖（保存于 `provider-settings.json`）。压缩（compaction）与会话标题请求固定保持 `5m`。 |
 | `claudeDeferTools` | `string[]` | `[]` | 仅 Claude 生效。要以 `defer_loading: true` 发送的工具字面名称或带单个结尾 `*` 的前缀（例如 `mcp__*`，不支持正则表达式），并自动附带 Anthropic 服务端工具搜索工具（`tool_search_tool_regex_20251119`）。为空时请求体保持不变。 |
+
+### Codex 传输选项
+
+建议先单独试用 `websocket`，确认网络和代理支持长连接后，再按需改为 `websocket-cached`。改回 `sse` 即可关闭长连接。两个模式都保留 `store: false`，无需升级宿主 Pi AI。没有会话标识的请求、标题和摘要生成仍走 SSE；下述可选预压缩单独使用普通 JSON。
+
+- 每个适配器最多保留 8 条连接，空闲 60 秒后关闭。按账号、会话和模型隔离；凭据或代理路由变化后不复用旧连接。握手失败或超过 5 秒、同一连接忙或没有空闲名额时，改发完整 SSE 请求。更短的流空闲超时和调用方取消优先。
+- 增量模式只在同一连接上使用上一轮成功响应的 `previous_response_id`。会话历史（含上一轮输出）、系统提示、工具和其他请求设置必须与上轮匹配，否则发送完整输入。增量记录在内存中只保存响应标识、前缀长度和摘要，不落盘。减少上传量不代表 token 用量一定减少。
+- 若增量请求的首帧明确返回 `previous_response_not_found`，丢弃连接并改发一次完整 SSE 请求。发送后断流或已收到部分输出时，传输层不自动重发；账号池和宿主的重试策略仍独立生效。
+- `STREAM_CLOSED` 表示发送后未收到完成事件。WebSocket 错误提示包含已读帧数、请求类型、是否已有输出，以及可用的关闭码，不附带对端原因原文。即使帧数为零也不能判断服务端是否已处理请求；重试前请核对文件或外部操作。同一账号、会话和模型在 2 分钟内的下一次普通请求走完整 SSE 一次。
+- 若 2 分钟内连续两次握手失败或发送后断流，接下来 5 分钟内的普通请求均走完整 SSE。到期后由下一次实际请求尝试恢复 WebSocket，不主动发包；成功后恢复正常，若到期后 2 分钟内再次尝试且失败则重新保护 5 分钟。最多保留 8 条内存记录；取消、登出和流空闲超时不计为连接故障，登出会清除对应记录。
+
+### 失败与取消
+
+Codex 对 HTTP、SSE 和 WebSocket 中明确的 429、502、503、504 使用一致的等待提示。429 优先采用订阅窗口重置时间；网关故障仅对相应账号下的模型设置冷却。Google AI Ultra 在尚未输出时对 502、503、504 最多重试两次，分别至少等待 2 秒和 4 秒；服务端要求等待超过 30 秒时，直接向上层报告等待时间，不在适配器中长时间阻塞。
+
+取消后，插件不再交付已缓冲的工具参数和完成事件。已执行的工具不会因此回滚。账号池仅在尚未交付内容且错误允许切换时尝试其他成员。
+
+### Codex 原生压缩与统计
+
+`codexNativeCompact` 与长连接、Zstd 独立。由 DSH 决定何时压缩以及选择哪段历史；只有 `purpose: compaction` 且末尾是单条文本指令的请求才尝试预压缩。Codex V2 将末尾指令临时替换为 `compaction_trigger`，流式请求 `POST /responses`。收到 `response.completed` 并验证压缩项后，在同一账号、同一模型的 SSE 请求中使用压缩项和原指令。检查点仍是 DSH 的文本摘要，重启、分支或换模型不依赖加密项。该功能不会扩大模型窗口，也不保证省 token。
+
+接口不支持、结果不兼容、解码后超过 8 MiB 或预压缩传输中断时，最多回退一次普通摘要，使用完整输入。此前预压缩仍可能消耗额度。摘要开始前若服务端明确拒绝压缩项（HTTP 400/422），同样允许一次回退。取消、空闲超时、凭据失败、限流或正式摘要传输中断时不回退。改回 `codexNativeCompact: false` 即可关闭，不影响既有摘要。
+
+在 **设置 → 订阅 → Codex → Codex 运行诊断与用量统计** 展开查看，点击“刷新统计”读取最新快照。这里汇总本次插件加载以来所有 Codex 账号的推理和压缩请求，重载清零。查看或刷新诊断只读取内存，不查询上游额度、不消耗恢复机会，也不改变已有用量历史的存储策略。
+
+- **传输快照**：配置模式不等于最近一次实际请求。并发时以最后发起的尝试为准，不是当前对话专属。即使配置 `websocket-cached`，摘要、标题或临时回退也可能走 SSE。连接复用并不保证增量发送：首次请求、前缀不匹配、没有新增输入、没有有效的上次响应时会发送完整历史。
+- **最近异常与恢复记录**：只保留最近 12 条，最新在前。若出现提前断开，可核对关闭码、已读帧数和是否已有输出，再看是否单次绕行或进入保护。保护按账号、会话和模型隔离，多个组合同时受保护时显示最早到期时间。事件不包含会话标识、账号、请求内容、令牌或原始错误消息；不同记录不一定来自同一会话。
+- **账号状态**：各订阅账号行展示可用的冷却、限流和凭据刷新信息。“刷新账号状态”只更新所选服务商的内存快照，不请求额度、不刷新令牌，也不会清除冷却。它不同于账号用量旁的刷新按钮。无记录不等于账号可用，也不代表额度充足。
+
+- 原生预压缩流只计入 Compact，不重复计入 SSE。有效原生压缩结果表示压缩项通过校验，不代表 DSH 已写入检查点；若后续摘要拒绝该压缩项，还会计入普通摘要回退。重试另计，增量请求是 WebSocket 的子集。未发消息的握手不计数；被拒绝、发送后取消和未正常结束的尝试计入失败。
+- 全量基准是每次尝试在不做增量发送或 Zstd 压缩时的 JSON 字节数。实际请求体按交给传输层的负载计，不含请求头、协议帧或响应，不代表服务端确认收到的字节数。原生预压缩与摘要是两次独立的请求，不能用两列之差推算其节省量。
+- 增量与 Zstd 分开统计。Zstd 缩减比例 = 1 − 压缩后字节总数 ÷ 对应原始字节总数，仅包含实际使用 Zstd 的尝试。被拒绝的压缩请求也计入；若回退，后续明文请求另计。负节省表示负载增大，以上都不是账单抵扣或端到端网络流量。
+- 输入缓存命中占比 = 缓存读取 Token ÷ 含缓存的输入 Token；输出已包含推理，不再累加。只累计有效用量报告，无输入时比例显示 `—`。服务端未上报用量不代表未计费。
 
 ### `rateLimit` 配置项
 
@@ -102,7 +141,7 @@ Google AI Ultra 默认使用内置桌面应用 OAuth 客户端。插件按以下
 | `pool.strategy` | `'priority' \| 'quota_aware' \| 'quota_normalized'` | `'quota_aware'` | 成员选择策略，详见[模型池、付费额度兜底与限流处理](./pool-and-rate-limits.zh.md)。 |
 | `pool.switchMargin` | `number`（≥ `1`） | `2` | `quota_aware` / `quota_normalized` 的滞后切换倍率：挑战者得分必须严格超过粘性成员得分的该倍数才会接管。 |
 | `pool.autoAccounts` | `boolean` | `true` | 自动将每个目录模型池化到该 provider 所有符合条件的已登录账号上（同时控制 `image_generate` 的自动账号调度）。 |
-| `pool.autoFamilies` | `boolean` | *（已弃用）* | `pool.autoAccounts` 的历史兼容别名。 |
+| `pool.autoFamilies` | `boolean` | *（已弃用）* | 仅未指定 `pool.autoAccounts` 时生效。若需兼容旧版，请显式设置 `pool.autoAccounts: false` 来关闭自动池。 |
 | `pool.families` | `Record<string, PoolMemberRef[]>` | `{}` | 按目录模型 ID 显式指定同 provider 成员列表，替换该模型的自动账号池。每项包含 `{ provider, model, account? }`（省略 `account` 表示默认账号）。 |
 | `pool.tiers` | `Record<string, PoolMemberRef[]>` | `{}` | 可选的额外模型选择器条目，支持异构（跨模型或跨 provider）回退列表，显示在首个成员所属 provider 分组下。 |
 

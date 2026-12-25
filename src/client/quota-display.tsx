@@ -90,7 +90,8 @@ export function usageFreshnessText(usage: ProviderUsage | undefined, failed: boo
       ? t('quotaReceivedAt', { date: new Date(snapshot.receivedAt).toLocaleString() })
       : t('quotaUpdateTimeMissing')
   return [
-    failed || snapshot.refreshFailed ? t('quotaRefreshFailed') : quotaIsStale(snapshot, now) ? t('quotaStale') : undefined,
+    snapshot.timeoutStreak ? t('quotaDelayed')
+      : failed || snapshot.refreshFailed ? t('quotaRefreshFailed') : quotaIsStale(snapshot, now) ? t('quotaStale') : undefined,
     time,
     validTimestamp(snapshot.retryAt) ? t('quotaRetryAt', { date: new Date(snapshot.retryAt).toLocaleString() }) : undefined,
   ].filter(Boolean).join(' · ')

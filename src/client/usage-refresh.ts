@@ -151,6 +151,30 @@ export class SharedUsageRefresh<Outcome> {
 export type UsageAccountFailure =
   | { kind: 'message'; message: string }
   | { kind: 'unavailable' }
+  | { kind: 'delayed' }
+
+interface RefreshResult {
+  refreshFailed?: boolean
+  timeoutStreak?: number
+  retryAt?: number
+  windows?: readonly unknown[]
+}
+
+/** A single slow lookup with real prior data is different from a failed login or outage. */
+function delayed(usage: RefreshResult): boolean {
+  return usage.refreshFailed === true && usage.timeoutStreak === 1 && !!usage.windows?.length
+}
+
+/** One cache-respecting follow-up only, after all first-time timeouts are eligible. */
+export function usageRetryAt(usages: readonly (RefreshResult | undefined)[]): number | undefined {
+  let latest: number | undefined
+  for (const usage of usages) {
+    if (usage && delayed(usage) && usage.retryAt !== undefined && Number.isFinite(usage.retryAt)) {
+      latest = Math.max(latest ?? 0, usage.retryAt)
+    }
+  }
+  return latest
+}
 
 /** Complete error state of one badge across network rounds and cache-only updates. */
 export interface UsageRefreshErrorState {
@@ -172,7 +196,7 @@ export function recordStatusRefreshError(error: unknown): UsageRefreshErrorState
 /** Record settled per-account usage results after a successful `status` RPC. */
 export function recordAccountRefreshResults(
   keys: readonly string[],
-  results: readonly PromiseSettledResult<{ usage: { refreshFailed?: boolean } }>[],
+  results: readonly PromiseSettledResult<{ usage: RefreshResult }>[],
 ): UsageRefreshErrorState {
   const accountErrors = new Map<string, UsageAccountFailure>()
   for (let i = 0; i < results.length; i++) {
@@ -182,7 +206,7 @@ export function recordAccountRefreshResults(
     if (result.status === 'rejected') {
       accountErrors.set(key, { kind: 'message', message: messageOf(result.reason) })
     } else if (result.value.usage.refreshFailed === true) {
-      accountErrors.set(key, { kind: 'unavailable' })
+      accountErrors.set(key, delayed(result.value.usage) ? { kind: 'delayed' } : { kind: 'unavailable' })
     }
   }
   return { statusError: undefined, accountErrors }
@@ -198,14 +222,14 @@ export function recordAccountRefreshResults(
 export function reconcileUsageRefreshErrors(
   state: UsageRefreshErrorState,
   liveKeys: ReadonlySet<string>,
-  readCached: (key: string) => { refreshFailed?: boolean } | undefined,
+  readCached: (key: string) => RefreshResult | undefined,
 ): UsageRefreshErrorState {
   const accountErrors = new Map<string, UsageAccountFailure>()
   for (const [key, failure] of state.accountErrors) {
     if (!liveKeys.has(key)) continue
     const cached = readCached(key)
     if (cached !== undefined && cached.refreshFailed !== true) continue
-    accountErrors.set(key, failure)
+    accountErrors.set(key, failure.kind === 'delayed' && cached && !delayed(cached) ? { kind: 'unavailable' } : failure)
   }
   return { statusError: state.statusError, accountErrors }
 }
@@ -216,7 +240,7 @@ export function resolveUsageRefreshFailure(state: UsageRefreshErrorState): Usage
   let unavailable: UsageAccountFailure | undefined
   for (const failure of state.accountErrors.values()) {
     if (failure.kind === 'message') return failure
-    unavailable ??= failure
+    if (!unavailable || failure.kind === 'unavailable') unavailable = failure
   }
   return unavailable
 }

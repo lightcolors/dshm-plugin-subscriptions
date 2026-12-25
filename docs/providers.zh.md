@@ -6,6 +6,14 @@
 
 ---
 
+## 切换模型时的历史回放
+
+历史转换只作用于当前请求，不改写已保存的会话。切换服务商或模型时保留可移植的对话文本、工具记录和目标模型支持的图片，不回放其他模型的私有推理或签名。带账号标记的回放记录还要匹配原账号。旧版 Kimi / GLM 直连历史若没有账号标记，只能核对服务商和模型；如需彻底隔离两个账号的历史，请新建会话。
+
+工具调用与返回值按助手轮次配对。后续轮次复用 ID 时，在当前请求中为调用和结果分配同一临时别名，不会用后续结果补齐前一轮。同一批并行调用中有重号时，所有重号调用的结果均标为未知，不按到达顺序猜测。未知不代表操作失败，重试有副作用的操作前仍须核对外部状态。切换到已明确仅接受文本的模型时，用户消息和工具结果里的图片会替换为文字占位，原始附件不变。
+
+**适用范围**：上述隔离只适用于本插件发送的请求。切回宿主内置的 DeepSeek 由宿主处理。在 DSH `0.3.0-rc.4+dshm.50` 上，用合成消息离线检查发现：如果交给宿主的历史仍含其他模型的推理文本，宿主可能把它序列化为 `thinking`，即使已移除回放签名。需要严格隔离时，请新建会话，只复制愿意共享的正文。可在已设置 `DSH_INSTALL_DIR` 的环境中运行 `node scripts/manual/check-deepseek-switch.mjs` 复查；该脚本拦截模拟请求，不调用真实服务。
+
 ## ChatGPT (Codex)
 
 ### 认证与账号标识
@@ -17,6 +25,8 @@
 ### 端点与目录版本自动探测
 
 - **Responses 流式接口**：`https://chatgpt.com/backend-api/codex/responses`（仅流式，`store: false`，`include: ["reasoning.encrypted_content"]`，`prompt_cache_key: sessionId`，并携带确定性 `session-id` 请求头）。
+- **可选传输**：默认走 SSE。`codexTransport` 可启用同一路径的 `wss://` 长连接和增量输入；`codexRequestZstd` 只影响 HTTP POST。详见 [Codex 传输选项](./configuration-and-storage.zh.md#codex-传输选项)。
+- **原生预压缩**：仅在开启 `codexNativeCompact` 且宿主发起摘要请求时，在 Responses 流式接口使用 `compaction_trigger`。保留可跨模型使用的文本摘要。详见[原生压缩与统计](./configuration-and-storage.zh.md#codex-原生压缩与统计)。
 - **模型目录**：`https://chatgpt.com/backend-api/codex/models?client_version=<version>`。会过滤掉 `visibility` 为 `hide` 或 `none` 的条目，并按 `priority` 排序。
 - **npm `@openai/codex` `client_version` 自动查询**：由于后端会根据 `client_version` 过滤可见模型，`CodexClientVersionCache` 会惰性查询 `https://registry.npmjs.org/@openai%2fcodex/latest`（无凭据、5 秒超时、成功缓存 6 小时 / 失败缓存 5 分钟、下限为内置 `0.153.4` 且永不降级）。在插件配置中显式设置 `codexClientVersion` 可覆盖该自动查询。
 - **Happy Eyeballs 建连超时下限**：插件启动时，`src/http.ts` 会将 Node 的 `net.autoSelectFamilyAttemptTimeout` 提升至至少 `1500` ms（`MIN_CONNECT_ATTEMPT_TIMEOUT_MS`，插件卸载时恢复原值），避免在高延迟链路上访问 Cloudflare 代理域名（如 `registry.npmjs.org`、`chatgpt.com`）时因 Node 默认 250 ms 超时导致双栈建连全部失败。
@@ -156,12 +166,15 @@
 | 模型 | 推理等级 | 默认 |
 | --- | --- | --- |
 | Gemini 4 Hydrogen | low、medium、high、xhigh | high |
+| Gemini Helium (`gemini-helium`) | minimal、low、medium、high、xhigh | high |
 | Gemini 4 Neon | low、medium、high、xhigh | high |
 | Gemini 4 Carbon | low、medium、high | medium |
 | Gemini 3.5 Flash-Lite | minimal、low、medium、high | low |
 | Gemini Flash-Lite (Latest) | minimal、low、medium、high | low |
 
 内置目录固定，可通过 `models.google-ai-ultra` 覆盖。
+
+遇到 HTTP 400 时，如果 Google 返回了可识别的字段路径，错误提示会显示安全前缀（例如 `tools[2].parameters`，下标从 0 开始）。若只有文字线索，提示仅供排查。插件不会回显服务端原文、工具参数名或请求内容，也不会为此自动删减工具或图片后重发。
 
 ---
 

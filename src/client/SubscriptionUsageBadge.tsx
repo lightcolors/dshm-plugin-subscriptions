@@ -41,6 +41,7 @@ import {
   recordAccountRefreshResults,
   recordStatusRefreshError,
   resolveUsageRefreshFailure,
+  usageRetryAt,
   SharedUsageRefresh,
   type UsageAccountFailure,
   type UsageRefreshErrorState,
@@ -66,7 +67,7 @@ const RefreshingIcon = hostIcon(primitives, 'LoadingOutline')
 const RefreshFailedIcon = hostIcon(primitives, 'WarningOutline')
 
 /** The pill's refresh feedback, exposed as `data-refresh-state` for styling and tests. */
-export type UsageRefreshState = 'idle' | 'refreshing' | 'error'
+export type UsageRefreshState = 'idle' | 'refreshing' | 'delayed' | 'error'
 
 /** How often the badge re-reads usage; the server also shares its own cache/negative-cache across UI surfaces. */
 const USAGE_POLL_INTERVAL_MS = 15 * 60_000
@@ -670,6 +671,14 @@ export function SubscriptionUsageBadge({
     }
   }, [rpc, displayMode, applyRoundOutcome, syncFromCache])
 
+  const retryAt = usageRetryAt(displays.flatMap(display => display.accounts.map(account => account.usage)))
+  useEffect(() => {
+    if (!rpc || displayMode === 'hidden' || retryAt === undefined) return
+    // A normal read joins siblings and respects every account's negative cache.
+    const timer = setTimeout(() => { void sharedBadgeRefresh(rpc).request(false) }, Math.max(0, retryAt - Date.now()))
+    return () => clearTimeout(timer)
+  }, [rpc, displayMode, retryAt])
+
   useEffect(() => {
     if (!pollModel) return
     let cancelled = false
@@ -753,11 +762,13 @@ export function SubscriptionUsageBadge({
   const expanded = expandedDisplays(displays, badgeSelection?.provider)
   const title = translate('usageBadgeTitle')
   const compactTitle = compact ? `${title}: ${collapsed[0]!.name} · ${translate('quotaDefaultAccount')} · ${compactSummary}` : undefined
-  const refreshState: UsageRefreshState = refreshing ? 'refreshing' : refreshFailure === undefined ? 'idle' : 'error'
+  const refreshState: UsageRefreshState = refreshing ? 'refreshing' : refreshFailure === undefined ? 'idle'
+    : refreshFailure.kind === 'delayed' ? 'delayed' : 'error'
   const refreshErrorText = refreshFailure === undefined ? undefined
     : refreshFailure.kind === 'message' ? refreshFailure.message : translate('usageBadgeLatestQuotaUnavailable')
   const refreshNote = refreshState === 'refreshing'
     ? translate('usageBadgeRefreshing')
+    : refreshState === 'delayed' ? translate('quotaDelayed')
     : refreshState === 'error' ? translate('usageBadgeRefreshFailed', { message: refreshErrorText }) : undefined
   const PillIcon = refreshState === 'refreshing' ? RefreshingIcon : refreshState === 'error' ? RefreshFailedIcon : UsageBadgeIcon
 
@@ -849,6 +860,7 @@ export function SubscriptionUsageBadge({
           </div>
           <div style={styles.titleRule} aria-hidden />
           {refreshState === 'error' && <div role="status" style={styles.refreshError}>{refreshNote}</div>}
+          {refreshState === 'delayed' && <div role="status" style={{ color: 'var(--dsw-alias-label-secondary)', marginBottom: 10 }}>{refreshNote}</div>}
           {expanded.map((d, index) => (
             <section key={d.provider} style={index === 0 ? undefined : styles.section}>
               <div style={styles.providerRow}>

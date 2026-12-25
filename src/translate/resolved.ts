@@ -10,6 +10,7 @@ import { llmErrorFromFailure } from '../providers/common.js'
 import * as llm from '@deepseek-ai/dsh-llm'
 import type { CompatibleContentBlock as ContentBlock, CompatibleMessage as Message, LegacyToolResultBlock as ToolResultBlock } from '../compat.js'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import { toolMessageCallId } from './history.js'
 
 /** An image block with its bytes resolved to inline base64 for the wire. */
 export interface ResolvedImagePart {
@@ -52,7 +53,7 @@ export function withToolResultImages(messages: readonly TranslatableMessage[]): 
     if (message.role === 'tool') {
       const parts = message.content.filter((part): part is ResolvedImagePart => part.type === 'image' && 'dataBase64' in part)
       if (parts.length > 0) {
-        images.push({ type: 'text', text: toolResultImagesLabel(String(message.toolCallId)) }, ...parts)
+        images.push({ type: 'text', text: toolResultImagesLabel(toolMessageCallId(message)) }, ...parts)
       }
     }
     for (const block of message.content) {
@@ -262,6 +263,8 @@ export function offloadedImageAccess(
  *   downscaled while the stored attachment and history stay untouched.
  * @param mapHostPath - the mounted filesystem's host-path mapping; when
  *   present, offload placeholders name a read-only copy the model can reopen.
+ * @param textOnly - also project legacy nested images that the host's
+ *   top-level text-only projection cannot see, without reading their bytes.
  * @returns the same messages with image blocks resolved for the translators.
  */
 export async function resolveImages(
@@ -270,6 +273,7 @@ export async function resolveImages(
   signal?: AbortSignal,
   limit?: ImageRequestLimit,
   mapHostPath?: HostPathMapper,
+  textOnly = false,
 ): Promise<readonly TranslatableMessage[]> {
   const hasImage = (block: ContentBlock): boolean => block.type === 'image'
     || (block.type === 'tool-result' && block.content.some(hasImage))
@@ -279,7 +283,7 @@ export async function resolveImages(
   const hasRetainedImage = (block: ContentBlock): boolean => block.type === 'image'
     ? !('offloaded' in block && block.offloaded === true)
     : block.type === 'tool-result' && block.content.some(hasRetainedImage)
-  if (attachments === undefined && messages.some(message => message.content.some(hasRetainedImage))) {
+  if (!textOnly && attachments === undefined && messages.some(message => message.content.some(hasRetainedImage))) {
     throw llmErrorFromFailure({
       message: 'dsh-plugin-subscriptions: the request carries an image but no attachments service is mounted; '
         + 'image input requires the harness attachment store',
@@ -301,11 +305,31 @@ export async function resolveImages(
     const stored = await attachments.readImage(ref, signal)
     return { data: stored.data, mediaType: stored.ref.mediaType, ref: stored.ref }
   }
+  // Share only the read/projection and encoded string within this request.
+  // Match the whole serialized reference, not just the id: metadata can affect
+  // validation, resizing and the editing hint. Each occurrence keeps its role.
+  const encoded = new Map<string, Promise<{ dataBase64: string; mediaType: string; ref: ImageAttachmentRef }>>()
+  const encodeOnce = (attachment: ImageAttachmentRef) => {
+    const key = JSON.stringify(attachment)
+    let pending = encoded.get(key)
+    if (!pending) {
+      pending = readForRequest(attachment).then(({ data, mediaType, ref }) => ({
+        dataBase64: Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('base64'), mediaType, ref,
+      }))
+      encoded.set(key, pending)
+    }
+    return pending
+  }
   const resolveBlock = async (block: ContentBlock, assistant = false): Promise<TranslatableBlock[]> => {
     if (block.type === 'tool-result') {
       return [{ ...block, content: (await Promise.all(block.content.map(part => resolveBlock(part)))).flat() }]
     }
     if (block.type !== 'image') return [block]
+    if (textOnly) {
+      const format = (llm as { textOnlyImageText?: (ref: ImageAttachmentRef) => string }).textOnlyImageText
+      return [{ type: 'text', text: format?.(block.attachment)
+        ?? `[image omitted because this model accepts text only; ${block.attachment.attachmentId}]` }]
+    }
     if ('offloaded' in block && block.offloaded === true) {
       // New hosts own the omission decision. Never restore omitted bytes,
       // including when the original attachment is no longer readable.
@@ -313,13 +337,9 @@ export async function resolveImages(
       return [{ type: 'text', text: format?.(block.attachment, offloadedImageAccess(attachments, mapHostPath, block.attachment))
         ?? `[image omitted to fit request image limits; ${block.attachment.attachmentId}]` }]
     }
-    const { data, mediaType: sentType, ref } = await readForRequest(block.attachment)
+    const { dataBase64, mediaType: sentType, ref } = await encodeOnce(block.attachment)
     const { attachmentId, mediaType, bytes, width, height, name } = ref
-    const image: ResolvedImagePart = {
-      type: 'image',
-      mediaType: sentType,
-      dataBase64: Buffer.from(data).toString('base64'),
-    }
+    const image: ResolvedImagePart = { type: 'image', mediaType: sentType, dataBase64 }
     // Assistant replay metadata is indexed by content block. Adding a helper
     // text block here would shift every later thought signature onto the wrong
     // block. User/tool image references still carry the editing-tool hint.

@@ -79,6 +79,33 @@ function unavailableMessage() {
     + GOOGLE_AI_ULTRA_MODELS.map(model => model.name).join(', ') + `. You can also use a Gemini API key (${KEY_LINK}).`
 }
 
+// Even a BadRequest field path can contain user-defined schema keys. Only emit
+// known wire fields and bounded numeric indices, never the raw message or path.
+function invalidArgumentMessage(badRequest: Record<string, unknown> | undefined, message: string): string {
+  const prefix = 'Google AI Ultra rejected the request (HTTP 400).'
+  const violations = badRequest?.fieldViolations ?? badRequest?.field_violations
+  if (Array.isArray(violations)) {
+    for (const item of violations) {
+      const field = googleRecord(item).field
+      if (typeof field !== 'string') continue
+      const wire = field.replace(/^request\./, '')
+      const path = /^tools(?:\[\d{1,4}\])?(?:\.parameters)?(?=\.|\[|$)/.exec(wire)?.[0]
+        ?? /^input(?:\[\d{1,4}\])?(?:\.content(?:\[\d{1,4}\])?)?(?=\.|\[|$)/.exec(wire)?.[0]
+        ?? /^generation_config(?:\.(?:thinking_level|thinking_summaries|max_output_tokens|tool_choice|stop_sequences))?(?=\.|$)/.exec(wire)?.[0]
+        ?? /^(?:model|system_instruction)$/.exec(wire)?.[0]
+      if (path) return `${prefix} Invalid field: ${path}.`
+    }
+  }
+  // Some Interactions responses have only a free-text error. Match specific
+  // protocol terms; never interpolate arbitrary provider text into the UI.
+  if (/\b(?:function_declarations|tool schema|json schema)\b|\btools\[\d+\]|\$ref\b/i.test(message)) {
+    return `${prefix} Check the tool definitions and parameter schemas.`
+  }
+  if (/\b(?:thinking_level|thinking_summaries|thinking level)\b/i.test(message)) return `${prefix} Check the reasoning level and summaries.`
+  if (/\b(?:image data|image format|invalid image|mime_type)\b/i.test(message)) return `${prefix} Check the input image data and media type.`
+  return `${prefix} Check the model settings, tool schemas, and input.`
+}
+
 export function allowanceDecision(waitSeconds?: number): GoogleErrorDecision {
   let countdown = ''
   if (waitSeconds !== undefined) {
@@ -141,11 +168,15 @@ export function classifyGoogleAiUltraError(
     if (/location is not supported|not available in your current location/i.test(message)) return terminal('region_unsupported', 'Google AI Ultra is unavailable in this region. See https://ai.google.dev/gemini-api/docs/available-regions.')
     if (/stored interactions|previous_interaction_id/i.test(message)) return terminal('stateless_required', 'Google AI Ultra requires stateless Interactions requests.')
     if (/not supported for per-user quota|(?:isn't|aren't) supported for this request/i.test(message)) return terminal('model_unavailable', unavailableMessage())
-    return terminal('invalid_argument', 'Google AI Ultra rejected the request (HTTP 400). Check the model settings, tool schemas, and input.')
+    return terminal('invalid_argument', invalidArgumentMessage(detail('BadRequest'), message))
   }
   if (status === 404) return terminal('not_found', 'Google AI Ultra endpoint or model not found (HTTP 404). Check the base URL and model ID.')
-  if (status === 503 || status === 504) {
-    return { kind: 'transient', status, code: status === 503 ? 'SERVER' : 'TIMEOUT', message: `Google AI Ultra is temporarily unavailable (HTTP ${status}).`, retryable: true }
+  if (status === 502 || status === 503 || status === 504) {
+    return {
+      kind: 'transient', status, code: status === 504 ? 'TIMEOUT' : 'SERVER',
+      message: `Google AI Ultra is temporarily unavailable (HTTP ${status}).`, retryable: true,
+      ...wait === undefined ? {} : { waitSeconds: wait },
+    }
   }
   // Upstream text can echo credentials or user content. Surface controlled copy only.
   return terminal('other', `Google AI Ultra request failed (HTTP ${status}).`)
@@ -166,6 +197,12 @@ export class GoogleAllowanceCooldowns {
       const until = now + decision.waitSeconds * 1000
       this.until.set(account, Math.max(until, this.until.get(account) ?? 0))
     }
+  }
+
+  /** Unlike active(), a diagnostics read never prunes or rounds the deadline. */
+  blockedUntil(account: string, now = Date.now()): number | undefined {
+    const until = this.until.get(account)
+    return until !== undefined && until > now ? until : undefined
   }
 
   active(account: string, now = Date.now()): GoogleErrorDecision | undefined {

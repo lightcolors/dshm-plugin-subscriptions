@@ -3,6 +3,7 @@ import type { ContentBlock, GenerateOptions, StreamChunk, TokenUsage } from '@de
 import { ToolCallId } from '../compat.js'
 import { googleRecord } from '../providers/google-ai-ultra-errors.js'
 import { bareGoogleModel, googleThinkingConfig, SINGLE_REQUEST_OUTPUT_CAP } from '../providers/google-ai-ultra-models.js'
+import { describeCall, toolMessageCallId } from './history.js'
 import type { TranslatableBlock, TranslatableMessage } from './resolved.js'
 
 type Text = { type: 'text'; text: string }
@@ -43,6 +44,11 @@ function hasSchemaRef(value: unknown): boolean {
   return Object.hasOwn(value, '$ref') || Object.values(value).some(hasSchemaRef)
 }
 
+// Names in a schema map can themselves be "$ref", "properties", etc. Likewise
+// literal examples/defaults are data, not another schema to dereference.
+const schemaMaps = new Set(['properties', 'patternProperties', 'dependentSchemas', 'dependencies', '$defs', 'definitions'])
+const literalValues = new Set(['const', 'default', 'enum', 'examples', 'example'])
+
 /** Preserve JSON Schema keywords and inline local definitions when possible. */
 export function googleToolParameters(parameters: Record<string, unknown>): Record<string, unknown> {
   const { $schema: _schema, ...root } = parameters
@@ -51,6 +57,7 @@ export function googleToolParameters(parameters: Record<string, unknown>): Recor
     if (Array.isArray(value)) return value.map(item => visit(item, seen))
     if (value === null || typeof value !== 'object') return value
     const { $ref, ...siblings } = googleRecord(value)
+    if ($ref !== undefined && typeof $ref !== 'string') throw new Error('Not an inlineable schema reference')
     let target: unknown
     if (typeof $ref === 'string') {
       if (!$ref.startsWith('#/') || seen.includes($ref) || remaining-- <= 0) throw new Error('Unresolved tool schema reference')
@@ -59,14 +66,29 @@ export function googleToolParameters(parameters: Record<string, unknown>): Recor
         const key = part.replaceAll('~1', '/').replaceAll('~0', '~')
         return Object.hasOwn(record, key) ? record[key] : undefined
       }, root)
-      if (target === undefined) throw new Error('Unresolved tool schema reference')
+      if (typeof target === 'boolean' && Object.keys(siblings).length === 0) return target
+      if (!target || typeof target !== 'object' || Array.isArray(target)) throw new Error('Unresolved tool schema reference')
     }
-    const fields = Object.fromEntries(Object.entries(siblings).map(([key, item]) => [key, visit(item, seen)]))
-    return typeof $ref === 'string' ? { ...googleRecord(visit(target, [...seen, $ref])), ...fields } : fields
+    const fields = Object.fromEntries(Object.entries(siblings).map(([key, item]) => {
+      if (literalValues.has(key)) return [key, item]
+      if (schemaMaps.has(key) && item && typeof item === 'object' && !Array.isArray(item)) {
+        return [key, Object.fromEntries(Object.entries(item).map(([name, child]) => [name, visit(child, seen)]))]
+      }
+      return [key, visit(item, seen)]
+    }))
+    if (typeof $ref !== 'string') return fields
+    const resolved = visit(target, [...seen, $ref])
+    if (typeof resolved === 'boolean' && Object.keys(fields).length === 0) return resolved
+    // Overwriting an existing validation keyword can silently weaken the schema.
+    if (!resolved || typeof resolved !== 'object' || Object.keys(fields).some(key => Object.hasOwn(resolved, key))) {
+      throw new Error('Cannot safely merge tool schema constraints')
+    }
+    return { ...resolved, ...fields }
   }
   const { $defs: _defs, definitions: _definitions, ...schema } = root
   try {
-    const translated = googleRecord(visit(schema, []))
+    const translated = visit(schema, [])
+    if (!translated || typeof translated !== 'object') throw new Error('Expected an object tool schema')
     return { type: 'object', properties: {}, ...translated }
   } catch {
     // Keep definitions intact when a recursive schema cannot be inlined.
@@ -95,15 +117,17 @@ function buildInput(messages: readonly TranslatableMessage[], provider: string, 
       if (text) system.push(text)
       continue
     }
-    const callId = message.toolCallId ?? message.tool_call_id
-    if (callId && (message.role === 'tool' || message.role === 'user')) {
-      result(callId, message.content, message.isError)
+    if (message.role === 'tool' || (message.role === 'user' && (message.toolCallId ?? message.tool_call_id) !== undefined
+      && !message.content.some(block => block.type === 'tool-result'))) {
+      result(toolMessageCallId(message), message.content, message.isError)
       continue
     }
     let signed = false
     const source = message.source
     const replay = source?.kind === 'model' && source.provider === provider && source.model === model ? googleRecord(source.replayState) : {}
-    const blocks = googleRecord(replay.response).kind === REPLAY_KIND && Array.isArray(replay.blocks) ? replay.blocks : []
+    const response = googleRecord(replay.response)
+    const blocks = response.kind === REPLAY_KIND && response.version === 1 && Array.isArray(replay.blocks)
+      && replay.blocks.length <= message.content.length ? replay.blocks : []
     for (const [index, block] of message.content.entries()) {
       if (block.type === 'tool-result') {
         result(block.toolCallId, block.content, block.isError)
@@ -132,7 +156,8 @@ function buildInput(messages: readonly TranslatableMessage[], provider: string, 
           else input.push({ type: 'model_output', content: [textBlock(block.text)] })
         }
       } else if (message.role === 'user') {
-        const parts = block.type === 'text' ? [textBlock(block.text)] : images([block])
+        const parts = block.type === 'text' ? [textBlock(block.text)]
+          : block.type === 'tool-call' ? [textBlock(describeCall(block))] : images([block])
         if (parts.length) {
           const previous = input.at(-1)
           if (previous?.type === 'user_input') previous.content.push(...parts)

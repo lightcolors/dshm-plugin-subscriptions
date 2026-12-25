@@ -18,11 +18,13 @@ export interface SseEvent {
  * Decode an SSE byte stream into events.
  * @param stream - raw response bytes; reads may split anywhere, including mid-UTF-8 sequence.
  * @param onActivity - called on every received chunk and comment line; drives the idle watchdog.
+ * @param byteLimit - optional decoded byte budget; exhaustion ends the stream as truncated.
  * @returns events in arrival order.
  */
 export async function* parseSse(
   stream: ReadableStream<Uint8Array>,
   onActivity?: () => void,
+  byteLimit = Infinity,
 ): AsyncGenerator<SseEvent> {
   const reader = stream.getReader()
   const decoder = new TextDecoder()
@@ -34,6 +36,8 @@ export async function* parseSse(
       const { done, value } = await reader.read()
       if (done) return
       onActivity?.()
+      byteLimit -= value.byteLength
+      if (byteLimit < 0) return
       pending += decoder.decode(value, { stream: true })
       let newline = pending.indexOf('\n')
       while (newline >= 0) {

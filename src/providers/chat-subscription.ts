@@ -22,11 +22,12 @@ import type {
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { proxiedFetch } from '../http.js'
 import { streamChatCompletions, toChatMessages, toChatTools } from '../translate/chat-completions.js'
+import { projectToolHistory, sameModel, type ReplayTarget } from '../translate/history.js'
 import { resolveImages } from '../translate/resolved.js'
 import type { TranslatableMessage } from '../translate/resolved.js'
 import { AccountTokenManager, DISCOVERY_TIMEOUT_MS, unionAccountCatalogs } from './accounts.js'
 import type { AccountAwareAdapter } from './accounts.js'
-import { discoverAcrossAccounts, idleWatchdog, httpLlmError, mapFetchFailure, mergeReasoning, ModelCatalogCache } from './common.js'
+import { discoverAcrossAccounts, idleWatchdog, httpLlmError, mapFetchFailure, mergeReasoning, ModelCatalogCache, withAbortSignal } from './common.js'
 import type { CatalogPersistence, DiscoveredModel, ModelEntry } from './common.js'
 import type { ProviderId } from '../auth/store.js'
 import {
@@ -125,28 +126,20 @@ function failure(message: string, code: BuiltinLlmFailureCode): LlmError {
 }
 
 /**
- * Attach each assistant turn's reasoning to the wire message the shared
- * translator produced. The shared translator intentionally drops reasoning
- * (Responses parity); thinking-only models need it replayed verbatim.
+ * Kimi/GLM require their own thinking back on tool rounds. Only infer the
+ * target for old callers passing an unambiguous single-model history.
  */
 export function withAssistantReasoning(
   messages: readonly TranslatableMessage[],
   system?: string,
+  target?: ReplayTarget,
 ): Record<string, unknown>[] {
-  const result = toChatMessages(messages, system)
-  const assistants = messages.filter(message => message.role === 'assistant'
-    && message.content.some(block => block.type === 'text' || block.type === 'tool-call'))
-  let index = 0
-  for (const wire of result) {
-    if (wire.role !== 'assistant') continue
-    const source = assistants[index++]
-    const reasoning = source?.content
-      .filter(block => block.type === 'reasoning')
-      .map(block => block.text)
-      .join('')
-    if (reasoning !== undefined && reasoning.length > 0) wire.reasoning_content = reasoning
+  if (!target) {
+    const source = messages.find(message => message.role === 'assistant')?.source
+    if (source?.kind === 'model' && (source.provider === 'kimi' || source.provider === 'glm')
+      && messages.every(message => message.role !== 'assistant' || sameModel(message, source))) target = source
   }
-  return result
+  return toChatMessages(messages, system, target)
 }
 
 /** Map a discovered entry onto the harness model info. */
@@ -397,8 +390,11 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
     const watchdog = idleWatchdog(signal, this.options.streamIdleTimeoutMs)
     let response: Response | undefined
     try {
-      let session = await this.options.tokens.session(account)
-      const messages = await resolveImages(options.messages, this.options.resolveAttachments(), watchdog.signal)
+      let session = await withAbortSignal(() => this.options.tokens.session(account), watchdog.signal)
+      const messages = await resolveImages(
+        projectToolHistory(options.messages), this.options.resolveAttachments(), watchdog.signal, undefined, undefined,
+        resolved.inputModalities?.includes('image') === false,
+      )
       // The harness normally passes the selected effort; when it does not,
       // the model's advertised default (including a user-configured default
       // from the model editor) is applied here so the choice is not lost.
@@ -418,7 +414,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
         model: options.model,
         ...effortBody,
         messages: definition.replayReasoning === true
-          ? withAssistantReasoning(messages, options.system)
+          ? withAssistantReasoning(messages, options.system, options)
           : toChatMessages(messages, options.system),
         stream: true,
         stream_options: { include_usage: true },
@@ -437,6 +433,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
           'accept': 'text/event-stream',
           ...await definition.headers?.(session) ?? {},
         }
+        watchdog.signal.throwIfAborted()
         return this.fetchFn(endpoint, {
           method: 'POST',
           redirect: 'error',
@@ -450,7 +447,7 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
         // The access token was revoked earlier than its stored expiry claimed:
         // refresh once and replay the request, the way the official clients do.
         void response.body?.cancel().catch(() => {})
-        session = await this.options.tokens.session(account, true)
+        session = await withAbortSignal(() => this.options.tokens.session(account, true), watchdog.signal)
         response = await request(session.accessToken)
       }
       if (response.redirected || (response.status >= 300 && response.status < 400)) {
@@ -462,8 +459,15 @@ export class ChatSubscriptionAdapter extends LlmAdapter implements AccountAwareA
       }
       const bodyStream = response.body
       if (bodyStream === null) throw failure(`${definition.label} returned no response body`, 'EMPTY_RESPONSE')
+      let hasThinking = false
       for await (const chunk of streamChatCompletions(bodyStream, watchdog.pulse)) {
-        yield chunk
+        watchdog.signal.throwIfAborted()
+        if (chunk.type === 'block-end' && chunk.block.type === 'reasoning' && chunk.block.text) hasThinking = true
+        // The existing account wrapper can now bind the actual model behind
+        // a route alias. No private text is copied into replay metadata.
+        if (definition.replayReasoning && hasThinking && chunk.type === 'finish' && chunk.reason.kind === 'tool-calls') {
+          yield { ...chunk, replayState: { response: { kind: 'chat-subscription-reasoning', version: 1 } } }
+        } else yield chunk
       }
     } catch (error) {
       if (error instanceof Error && ownedErrors.has(error)) throw error

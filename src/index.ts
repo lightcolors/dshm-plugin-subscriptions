@@ -59,6 +59,7 @@ import { readClaudeCodeCredentials, refreshClaudeSynced } from './auth/claude-co
 import { ResetRedemption, type ResetConsumeOutcome } from './providers/reset-redemption.js'
 import { BadRequest, registerAuthRpc } from './auth/rpc.js'
 import type {
+  AccountDiagnostics,
   AuthController,
   ImageBytesResult,
   LoginMethod,
@@ -122,9 +123,9 @@ import { registerWithAlias } from './tools/registration.js'
 import { buildAccountPools, poolKey } from './providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef } from './providers/pool-family.js'
 import { PoolHealthRegistry } from './providers/pool-health.js'
-import { PoolUsageTracker } from './providers/pool-usage.js'
+import { pollUsage, PoolUsageTracker, USAGE_FETCH_TIMEOUT_MS } from './providers/pool-usage.js'
 import { BADGE_FORCE_MIN_INTERVAL_MS } from './usage/refresh-policy.js'
-import { observeUsageFetchers, type SnapshotObserver, type UsageFetchers } from './usage/snapshot-hook.js'
+import { observeUsageFetchers, UsagePolls, type SnapshotObserver, type UsageFetchers } from './usage/snapshot-hook.js'
 import { WindowStore } from './usage/window-store.js'
 import type { HostSessionQuery } from './usage/host-events.js'
 import { PreTracking } from './usage/pre-tracking.js'
@@ -144,6 +145,7 @@ import {
   isCodexPermanentRefreshError,
   refreshCodex,
 } from './providers/codex.js'
+import { CodexMetrics } from './providers/codex-metrics.js'
 import {
   ClaudeAdapter,
   claudeFlow,
@@ -203,14 +205,20 @@ export const inject = ['llm']
 /** Default maximum provider idle time while one stream read is outstanding. */
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 300_000
 
-/** Bound on one pool quota poll — member selection must not hang on a usage endpoint. */
-export const POOL_USAGE_TIMEOUT_MS = DISCOVERY_TIMEOUT_MS
+/** Bound on a shared usage poll, independent of catalog and routing waits. */
+export const POOL_USAGE_TIMEOUT_MS = USAGE_FETCH_TIMEOUT_MS
 export { withTimeout } from './providers/common.js'
 
 /** Plugin config, validated by the same-named schemastery schema. */
 export interface Config {
   /** Codex /models client_version override; does not change account entitlements. */
   codexClientVersion?: string
+  /** Opt into Zstd for large Codex Responses POSTs. SSE responses stay unchanged. */
+  codexRequestZstd?: boolean
+  /** The two opt-in transports use WebSockets only for session-bound Codex calls. */
+  codexTransport?: 'sse' | 'websocket' | 'websocket-cached'
+  /** Precompact the selected history before generating a portable checkpoint. */
+  codexNativeCompact?: boolean
   /** Provider routes to register; defaults to every supported provider. */
   providers?: ProviderId[]
   /** Maximum provider idle time while one stream read is outstanding (default five minutes). */
@@ -298,6 +306,9 @@ export const Config: z<Config> = z.object({
     'codex', 'claude', 'grok', 'copilot', 'google-ai-ultra', 'kimi', 'glm', 'qwen',
   ]),
   codexClientVersion: z.string(),
+  codexRequestZstd: z.boolean().default(false),
+  codexTransport: z.union(['sse', 'websocket', 'websocket-cached']).default('sse'),
+  codexNativeCompact: z.boolean().default(false),
   streamIdleTimeoutMs: z.number().min(1).default(DEFAULT_STREAM_IDLE_TIMEOUT_MS),
   claudePromptCacheTtl: z.union(['5m', '1h']).default(DEFAULT_PROMPT_CACHE_TTL),
   claudeDeferTools: z.array(z.string()).default([]),
@@ -327,7 +338,8 @@ export const Config: z<Config> = z.object({
     enabled: z.boolean().default(true),
     strategy: z.union(['priority', 'quota_aware', 'quota_normalized']).default('quota_aware'),
     switchMargin: z.number().min(1).default(2),
-    autoAccounts: z.boolean().default(true),
+    // Default at use time: an injected true would mask legacy autoFamilies: false.
+    autoAccounts: z.boolean(),
     autoFamilies: z.boolean(),
     cooldown: z.boolean().default(true),
     families: z.dict(z.array(poolMemberSchema)),
@@ -583,13 +595,20 @@ export class SubscriptionsAuthController implements AuthController {
    * cannot be read off the flow manager.
    */
   private claims = new Map<ProviderId, number>()
+  private disposed = false
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    for (const provider of PROVIDER_IDS) void this.cancel(provider)
+  }
 
   constructor(
     private readonly flows: OAuthFlowManager,
     /** Device-flow attempts (copilot); polled in the background like the loopback flows. */
     private readonly deviceFlows: DeviceFlowManager,
     /** Announces an auth-state change so catalog readers re-query (fires `llm/adapters-updated`). */
-    private readonly onAuthChanged: (provider: ProviderId, account?: string) => void,
+    private readonly onAuthChanged: (provider: ProviderId, account?: string, cause?: 'default') => void,
     /** Lazy attachment-store lookup for the `image` endpoint. */
     private readonly resolveAttachments: () => AttachmentStore | undefined,
     /** Usage lookups for providers that expose a usage endpoint. */
@@ -623,6 +642,10 @@ export class SubscriptionsAuthController implements AuthController {
     private readonly googleCooldowns?: GoogleAllowanceCooldowns,
     /** Which ZCode station the GLM login and inference use. */
     private readonly glmStation: () => 'bigmodel' | 'zai' = () => 'bigmodel',
+    private readonly diagnostics?: {
+      pool: PoolHealthRegistry | undefined
+      refresh: (provider: ProviderId, account: string) => AccountDiagnostics['refresh']
+    },
   ) {}
 
   prepareReset(account: string, signal: AbortSignal) {
@@ -667,11 +690,26 @@ export class SubscriptionsAuthController implements AuthController {
     return { mediaType: 'video/mp4', dataBase64: data.toString('base64') }
   }
 
+  /** Match the caller's existing rows by position; never enumerate credentials or resolve a CLI version. */
+  accountDiagnostics(provider: ProviderId, accounts: string[]): (AccountDiagnostics | null)[] {
+    const observedAt = Date.now()
+    const cooling = this.diagnostics?.pool?.cooldownsFor(provider, accounts, observedAt)
+    return accounts.map(key => {
+      const refresh = this.diagnostics?.refresh(provider, key)
+      const cooldowns = cooling?.get(key)
+      const allowanceUntil = provider === 'google-ai-ultra' ? this.googleCooldowns?.blockedUntil(key, observedAt) : undefined
+      if (!refresh && !cooldowns && allowanceUntil === undefined) return null
+      return { observedAt, ...refresh && { refresh }, ...cooldowns && { cooldowns },
+        ...allowanceUntil === undefined ? {} : { allowanceUntil } }
+    })
+  }
+
   async status(provider: ProviderId): Promise<ProviderStatus> {
     const entries = await listAccounts(provider)
     // The plan name is shown by the usage section, so `detail` only carries errors.
     const detail = this.lastError.get(provider)
     const clientVersion = await this.clientVersions[provider]?.()
+    const diagnostics = this.accountDiagnostics(provider, entries.map(entry => entry.key))
     return {
       ...provider === 'qwen'
         ? { quotaLinked: entries.some(({ session }) => {
@@ -689,6 +727,7 @@ export class SubscriptionsAuthController implements AuthController {
         return {
           key,
           isDefault: index === 0,
+          ...diagnostics[index] ? { diagnostics: diagnostics[index] } : {},
           // A static platform key has no real expiry; do not show a fake one.
           ...provider === 'qwen' ? {} : { expiresAt: session.expiresAt },
           ...account === undefined ? {} : { account },
@@ -707,6 +746,11 @@ export class SubscriptionsAuthController implements AuthController {
   }
 
   async login(provider: ProviderId, method?: LoginMethod, account?: string): Promise<{ authorizeUrl: string; userCode?: string }> {
+    const generation = this.claims.get(provider)
+    const check = () => {
+      if (this.disposed || generation !== this.claims.get(provider)) throw new Error('login cancelled')
+    }
+    check()
     if (provider === 'claude' && method !== 'oauth') {
       const imported = this.readClaudeCreds()
       if (imported !== undefined) {
@@ -716,7 +760,7 @@ export class SubscriptionsAuthController implements AuthController {
         // cancel on top of that frees the listener, so `busy` clears and the
         // still-open browser tab cannot finish the flow.
         this.claim('claude')
-        this.flows.pending('claude')?.cancel()
+        this.flows.cancel('claude')
         // Keychain imports are bound: only they sync refreshes back to
         // Claude Code's credential store.
         const session: ClaudeSession = { ...imported, keychainBound: true }
@@ -730,19 +774,24 @@ export class SubscriptionsAuthController implements AuthController {
       }
       // No Claude Code CLI / credential store — fall back to interactive OAuth.
       const attempt = await this.flows.start('claude', claudeFlow)
+      check()
       this.completions.set('claude', this.complete('claude', attempt, this.claim('claude')))
       return { authorizeUrl: attempt.authorizeUrl }
     }
     if (provider === 'claude') {
       // Explicit browser flow: skip the credential import entirely.
       const attempt = await this.flows.start('claude', claudeFlow)
+      check()
       this.completions.set('claude', this.complete('claude', attempt, this.claim('claude')))
       return { authorizeUrl: attempt.authorizeUrl }
     }
     if (provider === 'kimi') {
       // Device flow: the UI shows the user code while the background task
       // polls the provider's OAuth host for the token pair.
-      const attempt = await this.deviceFlows.start(provider, await kimiDeviceFlow())
+      const spec = await kimiDeviceFlow()
+      check()
+      const attempt = await this.deviceFlows.start(provider, spec)
+      check()
       this.beginFinalizing(provider)
       this.completions.set(provider, this.completeKimiDevice(attempt))
       return { authorizeUrl: attempt.verificationUrl, userCode: attempt.userCode }
@@ -808,8 +857,9 @@ export class SubscriptionsAuthController implements AuthController {
       // Device flow: no redirect URI — the UI shows the user code while the
       // background task polls GitHub for the token.
       const attempt = await this.deviceFlows.start(provider, copilotDeviceFlow())
+      check()
       this.beginFinalizing(provider)
-      void this.completeDevice(provider, attempt)
+      this.completions.set(provider, this.completeDevice(provider, attempt, this.claim(provider)))
       return { authorizeUrl: attempt.verificationUrl, userCode: attempt.userCode }
     }
     let googleCredentials: GoogleAiUltraCredentials | undefined
@@ -820,7 +870,9 @@ export class SubscriptionsAuthController implements AuthController {
     }
     const spec = provider === 'grok' ? await grokFlow()
       : googleCredentials ? googleAiUltraFlow(googleCredentials) : codexFlow
+    check()
     const attempt = await this.flows.start(provider, spec)
+    check()
     // Claimed only once the attempt exists: a rejected `start()` (one attempt
     // per provider) must not supersede the attempt already running.
     this.beginFinalizing(provider)
@@ -848,6 +900,7 @@ export class SubscriptionsAuthController implements AuthController {
   private async complete(provider: ProviderId, attempt: OAuthAttempt, claim: number, googleCredentials?: GoogleAiUltraCredentials): Promise<void> {
     try {
       const code = await attempt.waitCode()
+      if (this.claims.get(provider) !== claim) return
       const session = await this.exchange(provider, code, attempt, googleCredentials)
       // Whoever claimed the session while the exchange ran owns it now, and
       // this result is stale. The check and the store call sit in one
@@ -880,14 +933,18 @@ export class SubscriptionsAuthController implements AuthController {
   }
 
   /** Drive one device-flow attempt to a stored session (the copilot path of {@link complete}). */
-  private async completeDevice(provider: ProviderId, attempt: DeviceAttempt): Promise<void> {
+  private async completeDevice(provider: ProviderId, attempt: DeviceAttempt, claim: number): Promise<void> {
     try {
       const githubToken = await attempt.waitToken()
+      if (this.claims.get(provider) !== claim) return
       const session = await completeCopilotLogin(githubToken)
+      if (this.claims.get(provider) !== claim) return
       await this.persist(provider, session)
+      if (this.claims.get(provider) !== claim) return
       this.lastError.delete(provider)
       this.onAuthChanged(provider, accountKeyOf(provider, session))
     } catch (error) {
+      if (this.claims.get(provider) !== claim) return
       // A user-cancelled attempt is not a failure worth surfacing.
       if (!(error instanceof Error && error.message === 'login cancelled')) {
         this.lastError.set(provider, errorChain(error))
@@ -1084,8 +1141,8 @@ export class SubscriptionsAuthController implements AuthController {
     this.claim(provider)
     this.loginStarts.get(provider)?.abort(new Error('login cancelled'))
     this.loginStarts.delete(provider)
-    this.flows.pending(provider)?.cancel()
-    this.deviceFlows.pending(provider)?.cancel()
+    this.flows.cancel(provider)
+    this.deviceFlows.cancel(provider)
     this.zcodeLogins.get(provider)?.cancel()
     this.zcodeLogins.delete(provider)
     this.qwenConsoleLogins.get(provider)?.cancel()
@@ -1120,7 +1177,7 @@ export class SubscriptionsAuthController implements AuthController {
 
   async setDefault(provider: ProviderId, account: string): Promise<void> {
     await setDefaultAccount(provider, account)
-    this.onAuthChanged(provider, account)
+    this.onAuthChanged(provider, account, 'default')
   }
 }
 
@@ -1163,6 +1220,7 @@ export function apply(ctx: Context, config: Config): void {
   const poolCooldownStore = new PoolCooldown()
   const poolCooldownEnabled = (): boolean => poolCooldownStore.get() ?? (config.pool?.cooldown !== false)
   const codexVersion = new CodexClientVersionCache()
+  const codexMetrics = new CodexMetrics()
   const claudeVersion = new ClaudeCliVersionCache()
   const providers = [...new Set(config.providers ?? [...PROVIDER_IDS])]
   const streamIdleTimeoutMs = config.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS
@@ -1223,8 +1281,9 @@ export function apply(ctx: Context, config: Config): void {
   let poolHealth: PoolHealthRegistry | undefined
   let poolUsage: PoolUsageTracker | undefined
   let poolAdapter: PoolAdapter | undefined
+  const autoAccounts = config.pool?.autoAccounts ?? config.pool?.autoFamilies ?? true
   const imagePool = new ImageAccountPool({
-    enabled: config.pool?.enabled !== false && (config.pool?.autoAccounts ?? config.pool?.autoFamilies ?? true),
+    enabled: config.pool?.enabled !== false && autoAccounts,
     cooldown: poolCooldownEnabled(),
     onWarn,
   })
@@ -1238,14 +1297,19 @@ export function apply(ctx: Context, config: Config): void {
     poolAdapter?.invalidate()
     for (const [route, handle] of handles) handle.replace([route])
   }
-  const authChanged = (provider: ProviderId, account?: string): void => {
+  const usagePolls = new UsagePolls()
+  const authChanged = (provider: ProviderId, account?: string, cause?: 'expired' | 'default'): void => {
     if (provider === 'codex' || provider === 'grok') imagePool.clear(provider, account)
     // Login, logout, and credential death all pass through here; a copilot
     // auth transition also drops the adapter's captured reasoning replay
     // state (isolation is already account-scoped — this is memory hygiene).
     if (provider === 'copilot') copilotAdapter?.clearReplayState()
+    if (provider === 'codex') codexAdapter?.clearConnections(account, cause === 'expired' ? cause : undefined)
+    if (cause === 'default') accountTokens.get(provider)?.clearRefreshSnapshot(account)
+    else accountTokens.get(provider)?.invalidate(account)
     adapters.get(provider)?.clearAccountCatalog(account)
     poolHealth?.clear(provider, account)
+    usagePolls.invalidate(provider, account)
     poolUsage?.invalidate(provider, account)
     poolAdapter?.invalidate()
     // Pool membership follows the accounts: re-announce every route so the
@@ -1359,15 +1423,24 @@ export function apply(ctx: Context, config: Config): void {
             refresh: refreshCodex,
             isPermanent: isCodexPermanentRefreshError,
           }),
-          onAccountRemoved: account => { authChanged('codex', account) },
+          onAccountRemoved: account => { authChanged('codex', account, 'expired') },
         })
         codexTokens = tokens
         accountTokens.set('codex', tokens as AccountTokenManager<StoredSession>)
         usageFetchers.codex = async (account, signal) => {
+          const started = Date.now()
           const session = await tokens.session(account)
           const usage = await fetchCodexUsage(session, proxiedFetch, signal)
           try {
-            const resetCredits = await fetchCodexResetCredits(session, proxiedFetch, signal)
+            // Optional reset data must not turn a successful slow quota read
+            // into a failed poll. Leave time to publish the ordinary snapshot.
+            const remaining = USAGE_FETCH_TIMEOUT_MS - (Date.now() - started) - 500
+            if (remaining <= 0) throw new Error('Reset credit lookup timed out')
+            const resetCredits = await withTimeout(
+              deadline => fetchCodexResetCredits(session, proxiedFetch, AbortSignal.any([signal, deadline])),
+              Math.min(remaining, 10_000),
+            )
+            if (resetCredits === undefined) throw new Error('Reset credit lookup timed out')
             return { ...usage, resetCredits }
           } catch (error) {
             // Reset credits are an optional private endpoint; preserve ordinary usage.
@@ -1378,6 +1451,10 @@ export function apply(ctx: Context, config: Config): void {
         let adapter!: CodexAdapter
         adapter = new CodexAdapter({
           ...config.codexClientVersion === undefined ? {} : { clientVersion: config.codexClientVersion },
+          requestZstd: config.codexRequestZstd === true,
+          transport: config.codexTransport ?? 'sse',
+          nativeCompact: config.codexNativeCompact === true,
+          metrics: codexMetrics,
           resolveClientVersion: () => codexVersion.resolve(),
           models: catalog.codex,
           streamIdleTimeoutMs,
@@ -1402,6 +1479,7 @@ export function apply(ctx: Context, config: Config): void {
             && adapter.supportsFastTier(model),
         })
         codexAdapter = adapter
+        ctx.effect(() => () => adapter.dispose(), 'dsh-plugin-subscriptions: codex connections')
         adapters.set('codex', adapter)
         handles.set('codex', register('codex', adapter))
         break
@@ -1730,24 +1808,25 @@ export function apply(ctx: Context, config: Config): void {
     catch { onWarn(`Could not track the ${provider} quota window`) }
   }
   observeUsageFetchers(usageFetchers, trackUsage)
+  for (const provider of PROVIDER_IDS) {
+    const fetcher = usageFetchers[provider]
+    if (fetcher) usageFetchers[provider] = (account, signal) => usagePolls.run(provider, account, signal, fetcher)
+  }
 
-  // Every usage poll gets a hard timeout: a cold usage cache AWAITS the first
-  // fetch during member selection, and a hanging usage endpoint must degrade
-  // gracefully rather than stalling a request. Constructed even when account
+  // A poll may outlive an individual pool member selection. Constructed even when account
   // pooling is disabled so Settings and the status-bar badge still share the
   // TTL, in-flight dedupe, negative cache, and forced-refresh floor while pool
   // routing itself stays gated on `pool.enabled !== false` below.
   const usageFetcherFor = (provider: ProviderId, account: string): (() => Promise<ProviderUsage>) | undefined => {
     const fetcher = usageFetchers[provider]
     return fetcher === undefined ? undefined : () =>
-      fetcher(account, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS))
+      pollUsage(signal => fetcher(account, signal))
   }
   poolUsage = new PoolUsageTracker(usageFetcherFor)
 
   // Each catalog model keeps its picker identity. A single eligible account
   // still uses the pool for quota checks and cooldowns. Tiers add extra rows.
   const poolConfig = config.pool
-  const autoAccounts = poolConfig?.autoAccounts ?? poolConfig?.autoFamilies ?? true
   if (poolConfig?.enabled !== false && adapters.size >= 1) {
     poolHealth = new PoolHealthRegistry({ enabled: poolCooldownEnabled() })
     const families = async (): Promise<Map<string, PoolDefinition>> => {
@@ -1764,7 +1843,7 @@ export function apply(ctx: Context, config: Config): void {
             const catalogs = (await Promise.all(accounts.map(async account => {
               const models = await withTimeout(
                 signal => adapter.listOwnModels(provider, account, signal, true),
-                POOL_USAGE_TIMEOUT_MS,
+                DISCOVERY_TIMEOUT_MS,
               )
               const settings = preferences.get(provider).accounts
               const policy = settings && Object.hasOwn(settings, account) ? settings[account] : undefined
@@ -1949,7 +2028,7 @@ export function apply(ctx: Context, config: Config): void {
     account => poolUsage?.invalidate('codex', account),
     (account, at, kinds) => { usageStore.redeem('codex', account, at, kinds) },
   )
-  registerAuthRpc(ctx, new SubscriptionsAuthController(
+  const authController = new SubscriptionsAuthController(
     flows, deviceFlows, authChanged, resolveAttachments, usageFetchers, undefined, poolUsage, googleCredentials,
     {
       ...providers.includes('codex') ? {
@@ -1963,7 +2042,17 @@ export function apply(ctx: Context, config: Config): void {
     (provider, account) => poolHealth?.clear(provider, account),
     googleCooldowns,
     () => config.glm?.station === 'zai' ? 'zai' : 'bigmodel',
-  ), speed, {
+    { pool: poolHealth, refresh: (provider, account) => accountTokens.get(provider)?.refreshSnapshot(account) },
+  )
+  ctx.effect(() => () => {
+    authController.dispose()
+    usagePolls.dispose()
+    for (const tokens of accountTokens.values()) tokens.invalidate()
+    copilotAdapter?.clearReplayState()
+    speedBySession.clear()
+    speedBySessionModel.clear()
+  }, 'dsh-plugin-subscriptions: login attempts and session caches')
+  registerAuthRpc(ctx, authController, speed, {
     get: () => proxyGetConfig(),
     set: input => proxySetConfig(input),
     test: payload => proxyTestConnection(payload.url, payload.proxy),
@@ -2088,7 +2177,7 @@ export function apply(ctx: Context, config: Config): void {
   ), {
     get: () => poolCooldownEnabled(),
     set: enabled => applyPoolCooldown(enabled),
-  } satisfies PoolCooldownController)
+  } satisfies PoolCooldownController, () => codexMetrics.snapshot(codexAdapter?.diagnostics()))
 
   // OpenCode-style cadence: a startup check (five-minute cache freshness),
   // then one hour between completed runs. Picker reads never schedule refreshes.
@@ -2108,17 +2197,19 @@ export function apply(ctx: Context, config: Config): void {
   // consumer). OAuth-only accounts refresh on demand and are not touched.
   if (claudeTokens !== undefined) {
     const tokens = claudeTokens
+    let stopped = false
+    let syncing = false
     const syncTimer = setInterval(() => {
-      void tokens.list().then((accounts) => {
-        for (const { key, session } of accounts) {
-          if (session.keychainBound !== true) continue
-          tokens.session(key).catch(() => {
-            // Best-effort: TokenManager already surfaces failures via onRemoved.
-          })
-        }
-      }, () => undefined)
+      if (stopped || syncing) return
+      syncing = true
+      void tokens.list().then(async accounts => {
+        if (stopped) return
+        await Promise.allSettled(accounts.filter(({ session }) => session.keychainBound === true)
+          .map(({ key }) => tokens.session(key)))
+      }).catch(() => {}).finally(() => { syncing = false })
     }, 5 * 60_000)
-    ctx.effect(() => () => { clearInterval(syncTimer) }, 'dsh-plugin-subscriptions: claude background sync timer')
+    syncTimer.unref()
+    ctx.effect(() => () => { stopped = true; clearInterval(syncTimer) }, 'dsh-plugin-subscriptions: claude background sync timer')
   }
 
   // `web` is optional on headless/minimal compositions. Register Codex behind

@@ -18,6 +18,7 @@ import type { ClaudeSession } from '../auth/store.js'
 import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
+import { projectToolHistory } from '../translate/history.js'
 import { hostSupportsImageOffload, IMAGE_OFFLOAD_REQUIRED, requiredImageOffloadCount, resolveImages } from '../translate/resolved.js'
 import type { HostPathMapper, ImageRequestLimit, TranslatableMessage } from '../translate/resolved.js'
 import {
@@ -1093,12 +1094,15 @@ export class ClaudeAdapter extends LlmAdapter {
   private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
     try {
+      account ??= await this.options.tokens.defaultAccount()
       let session = await this.options.tokens.session(account)
-      const accountKey = account ?? await this.options.tokens.defaultAccount() ?? 'default'
+      const accountKey = account ?? 'default'
       let replayThinking = true
       let allowFast = !this.fastCoolingDown(accountKey, options.model)
       let sent = await this.request(options, session, watchdog.signal, replayThinking, allowFast)
       if (sent.response.status === 401) {
+        await sent.response.body?.cancel().catch(() => {})
+        watchdog.signal.throwIfAborted()
         session = await this.options.tokens.session(account, true)
         sent = await this.request(options, session, watchdog.signal, replayThinking, allowFast)
       }
@@ -1132,7 +1136,10 @@ export class ClaudeAdapter extends LlmAdapter {
       if (sent.response.body === null) {
         throw new LlmError('claude API returned no response body', EMPTY_RESPONSE_CODE)
       }
-      yield* streamAnthropic(sent.response.body, () => { watchdog.pulse() }, sent.binding)
+      for await (const chunk of streamAnthropic(sent.response.body, watchdog.pulse, sent.binding)) {
+        watchdog.signal.throwIfAborted()
+        yield chunk
+      }
     } catch (error: unknown) {
       throw mapFetchFailure('claude API', error, watchdog, options.signal)
     } finally {
@@ -1171,8 +1178,10 @@ export class ClaudeAdapter extends LlmAdapter {
     replayThinking = true,
     allowFast = true,
   ): Promise<{ response: Response; binding: ThinkingBinding; replayedThinking: number; fast: boolean }> {
+    const configured = this.options.models.find(entry => entry.id === options.model)
     const messages = await resolveImages(
       options.messages, this.options.resolveAttachments?.(), signal, CLAUDE_IMAGE_LIMIT, this.options.resolveHostPathMapper?.(),
+      configured?.inputModalities?.includes('image') === false,
     )
     if (hostSupportsImageOffload()) {
       const offloadImages = requiredImageOffloadCount(messages, CLAUDE_REQUEST_IMAGE_BUDGET)
@@ -1187,15 +1196,14 @@ export class ClaudeAdapter extends LlmAdapter {
       }
     }
     const disc = await this.discovered(options.model)
-    const maxTokens = options.maxTokens
-      ?? claudeMaxTokens(this.options.models.find(entry => entry.id === options.model), disc)
+    const maxTokens = options.maxTokens ?? claudeMaxTokens(configured, disc)
     const thinking = this.thinkingParam(disc?.thinkingType, maxTokens)
     const effort = options.reasoningEffort !== undefined && disc?.reasoning !== undefined
       ? String(options.reasoningEffort)
       : undefined
     const cacheTtl = this.options.promptCacheTtlOverride?.() ?? this.options.promptCacheTtl
     const built = claudeRequest(
-      options, messages, maxTokens, thinking, effort, cacheTtl, replayThinking, this.options.deferToolPatterns?.() ?? [],
+      options, projectToolHistory(messages), maxTokens, thinking, effort, cacheTtl, replayThinking, this.options.deferToolPatterns?.() ?? [],
     )
     const bound = (built.body.thinking as Record<string, unknown> | undefined)?.block_binding !== undefined
     // Auxiliary requests (compaction, session titles) stay at standard speed:

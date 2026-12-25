@@ -20,6 +20,7 @@ import type {
   ToolSchema,
 } from '@deepseek-ai/dsh-llm'
 import { parseSse } from './sse.js'
+import { describeCall, toolMessageCallId } from './history.js'
 import { toolResultImagesLabel } from './resolved.js'
 import type { ResolvedToolResultBlock, TranslatableBlock, TranslatableMessage } from './resolved.js'
 
@@ -516,12 +517,6 @@ const GENERATED_TOOL_ID_MAX_LENGTH = 64
 /** Base64url digest characters closing a generated id (96 bits). */
 const GENERATED_TOOL_ID_DIGEST = 16
 
-/** The call id a tool-role message answers: its own correlation field, else the call its source names. */
-function toolMessageCallId(message: TranslatableMessage): string | undefined {
-  return message.toolCallId ?? message.tool_call_id
-    ?? (message.source?.kind === 'tool' ? String(message.source.callId) : undefined)
-}
-
 /**
  * The accepted id sent for a refused one: the original with every run of
  * refused characters replaced by `_`, cut short, then a digest of the whole
@@ -670,7 +665,6 @@ export function assembleAnthropicMessages(
     const blocks: Record<string, unknown>[] = []
     if (message.role === 'tool') {
       const id = toolMessageCallId(message)
-      if (id === undefined) throw new LlmError('tool result has no call id', 'INVALID_REQUEST')
       blocks.push(...toolResultBlocks({
         type: 'tool-result',
         toolCallId: ToolCallId(id),
@@ -715,7 +709,7 @@ export function assembleAnthropicMessages(
           // descriptive text instead of a call the API would reject.
           blocks.push(role === 'assistant'
             ? assistantWireBlock(block, toolId) as Record<string, unknown>
-            : { type: 'text', text: `[tool call ${block.name}: ${block.arguments}]` })
+            : { type: 'text', text: describeCall(block) })
           break
         case 'tool-result':
           blocks.push(...toolResultBlocks(block, toolId(String(block.toolCallId))))

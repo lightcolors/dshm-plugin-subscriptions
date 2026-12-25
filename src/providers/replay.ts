@@ -53,7 +53,9 @@ export async function* streamAccountWithReplay(
         return { ...message, source: { ...source, provider: options.provider, model, replayState: { ...replay, response: response.state } } }
       }
       const { replayState: _discarded, ...withoutReplay } = source
-      return { ...message, source: withoutReplay }
+      // A direct route may have the same provider and model on two accounts.
+      // Its private reasoning is in the blocks, not just in the envelope.
+      return { ...message, source: withoutReplay, content: message.content.filter(block => block.type !== 'reasoning') }
     }
     // Unwrapped older histories retain their existing direct-route behavior.
     // An alias alone cannot identify which concrete member produced old replay.
