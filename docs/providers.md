@@ -10,7 +10,9 @@ Per-provider authentication, upstream endpoints, wire quirks, and advanced optio
 
 The adapter projects history per request without rewriting the saved conversation. It keeps portable text, tool records and supported images, but does not replay another model's private reasoning or signatures. Account-bound replay must also match the original account. Older direct Kimi / GLM histories without an account marker can only be checked against provider and model. Start a new conversation if accounts need completely separate histories.
 
-Tool results are paired within the same assistant turn, not with another turn reusing the same ID. Identical IDs within a single batch cannot be reliably disambiguated. A missing result is an unknown outcome, not proof of failure; check external state before repeating side effects. When a model is known to accept text only, images in user messages and tool results become text placeholders; the original attachments are unchanged.
+Tool results are paired within the same assistant turn. A reused ID in a later turn receives a request-local alias shared by the call and its result. If several parallel calls in one turn share an ID, all their outcomes are marked unknown rather than guessed from arrival order. An unknown outcome is not proof of failure; check external state before repeating side effects. When a model is known to accept text only, images in user messages and tool results become text placeholders; the original attachments are unchanged.
+
+**Scope**: these isolation rules apply only to requests sent by this plugin. Switching back to built-in DeepSeek uses the host adapter. In an offline probe of DSH `0.3.0-rc.4+dshm.50`, foreign reasoning text still present in the supplied history could be serialized as `thinking` even after replay signatures were removed. For strict separation start a fresh session and copy only the intended public text. With `DSH_INSTALL_DIR` set, run `node scripts/manual/check-deepseek-switch.mjs` to check the host using synthetic messages and intercepted requests.
 
 ## ChatGPT (Codex)
 
