@@ -1132,7 +1132,7 @@ export class CodexAdapter extends LlmAdapter {
 
   private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     const websocket = this.options.transport === 'websocket' || this.options.transport === 'websocket-cached'
-    const turn = this.sockets.beginTurn(account, options.signal)
+    const turn = this.sockets.beginTurn(account, options.signal, this.options.streamIdleTimeoutMs)
     const watchdog = idleWatchdog(turn.signal, this.options.streamIdleTimeoutMs)
     let attempt: CodexAttempt | undefined
     let compaction: CompactFlow | undefined
@@ -1184,7 +1184,7 @@ export class CodexAdapter extends LlmAdapter {
       else if (!options.sessionId) sseReason = 'noSession'
       else {
         onSocket = true
-        const served = yield* this.sockets.stream(CODEX_API_URL, account, headersFor(session), body, watchdog)
+        const served = yield* this.sockets.stream(CODEX_API_URL, account, headersFor(session), body, watchdog, turn.checkInitialTimeout)
         if (served === true) return
         sseReason = served
         onSocket = false

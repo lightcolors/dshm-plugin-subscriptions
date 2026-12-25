@@ -185,12 +185,21 @@ export class CodexSockets {
   ) {}
 
   /** Cover async credential lookup, attachment resolution, route selection and SSE fallback too. */
-  beginTurn(account: string | undefined, caller?: AbortSignal) {
+  beginTurn(account: string | undefined, caller?: AbortSignal, timeoutMs = Infinity) {
     if (this.disposed) throw new LlmError('Codex adapter disposed', 'ABORTED')
+    const start = stamp()
     const controller = new AbortController()
     this.turns.set(controller, account)
     return {
       signal: caller ? AbortSignal.any([caller, controller.signal]) : controller.signal,
+      // Only before the first send: no frame has reset the watchdog yet.
+      // A delayed open callback can otherwise beat both timers on wake.
+      checkInitialTimeout: () => {
+        const now = stamp()
+        if (Math.max(now.wall - start.wall, now.mono - start.mono) >= timeoutMs) {
+          throw new LlmError('codex API stream idle timeout', 'TIMEOUT')
+        }
+      },
       stop: () => { this.turns.delete(controller) },
     }
   }
@@ -288,10 +297,11 @@ export class CodexSockets {
   /** Only a specific fallback reason permits sending the full request over SSE. Never fall
    * back after send unless the server explicitly rejected a stale prefix. */
   async *stream(url: string, account: string | undefined, headers: Record<string, string>,
-    body: CodexBody, watchdog: IdleWatchdog): AsyncGenerator<StreamChunk, true | SocketFallback> {
+    body: CodexBody, watchdog: IdleWatchdog, checkInitialTimeout?: () => void): AsyncGenerator<StreamChunk, true | SocketFallback> {
     const dispatcher = await withAbortSignal(() => subscriptionDispatcher(url), watchdog.signal) ?? getGlobalDispatcher()
     watchdog.signal.throwIfAborted()
     if (this.disposed) throw new LlmError('Codex adapter disposed', 'ABORTED')
+    checkInitialTimeout?.()
     const key = JSON.stringify([account, headers['session-id'], body.prompt_cache_key, body.model, url])
     const now = stamp()
     // The first request after wake can run before any idle timers. Reap all
@@ -350,6 +360,7 @@ export class CodexSockets {
         }, dispatcher)
       } catch {
         watchdog.signal.throwIfAborted()
+        checkInitialTimeout?.()
         handshake?.(false)
         this.recordFailure(key, account, 'handshake')
         return 'handshake'
@@ -379,6 +390,7 @@ export class CodexSockets {
     try {
       const ready = !connecting || await opened(socket, signal)
       signal.throwIfAborted()
+      checkInitialTimeout?.()
       if (!ready || socket.readyState !== WebSocket.OPEN || (connecting && age(connecting, stamp()) >= CONNECT_MS)) {
         handshake?.(false)
         this.recordFailure(key, account, 'handshake')
