@@ -1,5 +1,6 @@
 import { createHash, type Hash } from 'node:crypto'
 import type { ResponsesRequestInput, ResponsesStreamEvent } from '../translate/responses.js'
+import { prefixItem } from './codex-prefix-item.js'
 
 export type CodexBody = Record<string, unknown> & Pick<ResponsesRequestInput, 'input'>
 
@@ -28,10 +29,8 @@ export function prepareContinuation(body: CodexBody, previous?: Continuation): P
   const hash = startPrefix(body)
   let prefixBytes = 0
   for (let i = 0; i < previous.length; i++) {
-    const json = JSON.stringify(body.input[i])
-    hash.update('\n').update(json)
     // The tail is nonempty, so each removed item also removes one comma.
-    prefixBytes += Buffer.byteLength(json) + 1
+    prefixBytes += prefixItem(hash, body.input[i], true) + 1
   }
   const checked = { hash, length: previous.length }
   // Even on a miss this is the prefix of the CURRENT body, not the old one.
@@ -65,7 +64,7 @@ export function completedPrefix(body: CodexBody, response: ResponsesStreamEvent[
   }
   if (!output.length) return
   const hash = checked?.hash ?? startPrefix(body)
-  for (let i = checked?.length ?? 0; i < body.input.length; i++) hash.update('\n').update(JSON.stringify(body.input[i]))
-  for (const item of output) hash.update('\n').update(JSON.stringify(item))
+  for (let i = checked?.length ?? 0; i < body.input.length; i++) prefixItem(hash, body.input[i])
+  for (const item of output) prefixItem(hash, item)
   return { id: response.id, length: body.input.length + output.length, digest: hash.digest('hex') }
 }
