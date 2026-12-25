@@ -11,7 +11,7 @@ import { generateDpopKey } from '../src/providers/google-ai-ultra-dpop.js'
 import { GOOGLE_AI_ULTRA_MODELS } from '../src/providers/google-ai-ultra-models.js'
 import { GoogleAiUltraAdapter, googleInteractionsUrl } from '../src/providers/google-ai-ultra.js'
 import { PoolAdapter } from '../src/providers/pool.js'
-import { PoolHealthRegistry } from '../src/providers/pool-health.js'
+import { classifyPoolFailure, PoolHealthRegistry } from '../src/providers/pool-health.js'
 import { PoolUsageTracker } from '../src/providers/pool-usage.js'
 import { poolKey } from '../src/providers/pool-family.js'
 import type { FetchFn } from '../src/providers/common.js'
@@ -457,7 +457,7 @@ test('401 forces one refresh, and rate and transient retries stay bounded', asyn
   assert.deepEqual(seen, ['Bearer access', 'Bearer fresh-access'])
   assert.deepEqual(unauthorized.sessions, [['primary', undefined], ['primary', true]])
 
-  for (const status of [429, 503, 504]) {
+  for (const status of [429, 502, 503, 504]) {
     let requests = 0
     const failing = await harness(async () => { requests++; return new Response(null, { status }) })
     await assert.rejects(run(failing.adapter.stream(base)), (error: LlmError) => error.failure.status === status)
@@ -465,6 +465,25 @@ test('401 forces one refresh, and rate and transient retries stay bounded', asyn
     if (status === 429) assert.ok(failing.waits.every(ms => ms >= 15_000 && ms < 17_000))
     else assert.deepEqual(failing.waits, [2000, 4000])
   }
+})
+
+test('gateway failures honor explicit waits without extending the local retry loop indefinitely', async () => {
+  let requests = 0
+  const { adapter, waits } = await harness(async () => {
+    const status = [502, 503, 504][requests++]
+    return new Response(null, { status, headers: { 'Retry-After': String(status === 502 ? 7 : status === 503 ? 1 : 120) } })
+  })
+  await assert.rejects(run(adapter.stream(base)), (error: LlmError) => {
+    assert.equal(error.code, 'TIMEOUT')
+    assert.equal(error.failure.providerRetryAfterMs, 120_000)
+    assert.deepEqual(classifyPoolFailure(error, provider), { action: 'switch', reason: 'TIMEOUT', scope: 'member', cooldownMs: 120_000 })
+    return true
+  })
+  assert.deepEqual(waits, [7000, 4000])
+  assert.equal(requests, 3)
+  const long = await harness(async () => new Response(null, { status: 503, headers: { 'Retry-After': '60' } }))
+  await assert.rejects(run(long.adapter.stream(base)), (error: LlmError) => error.failure.providerRetryAfterMs === 60_000)
+  assert.deepEqual(long.waits, [])
 })
 
 test('monthly allowance fails fast across models and a pool can fall over to another account', async () => {

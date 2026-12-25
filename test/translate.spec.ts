@@ -302,7 +302,7 @@ test('tool-result images: resolve attachments and retain parallel results before
       return { ref, data: new Uint8Array([104, 105]) }
     },
   } as never, signal)
-  assert.equal(reads, 2)
+  assert.equal(reads, 1, 'identical references share one read; outputs retain both positions')
   assert.deepEqual(messages, before, 'must not mutate stored history')
   const anthropic = toAnthropicMessages(resolved)
   for (const result of anthropic[1].content) {

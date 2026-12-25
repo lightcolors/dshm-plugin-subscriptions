@@ -931,10 +931,13 @@ export class GrokAdapter extends LlmAdapter {
   private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
     try {
+      account ??= await this.options.tokens.defaultAccount()
       let session = await this.options.tokens.session(account)
       let response = await this.request(options, session, watchdog.signal)
       if (response.status === 401) {
         // One forced refresh + retry on an unexpired-but-rejected token.
+        await response.body?.cancel().catch(() => {})
+        watchdog.signal.throwIfAborted()
         session = await this.options.tokens.session(account, true)
         response = await this.request(options, session, watchdog.signal)
       }
@@ -947,7 +950,10 @@ export class GrokAdapter extends LlmAdapter {
       if (response.body === null) {
         throw new LlmError('grok API returned no response body', EMPTY_RESPONSE_CODE)
       }
-      yield* streamResponses(response.body, () => { watchdog.pulse() })
+      for await (const chunk of streamResponses(response.body, watchdog.pulse)) {
+        watchdog.signal.throwIfAborted()
+        yield chunk
+      }
     } catch (error: unknown) {
       throw mapFetchFailure('grok API', error, watchdog, options.signal)
     } finally {

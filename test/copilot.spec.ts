@@ -1036,6 +1036,84 @@ test('replay state never crosses accounts (logout → relogin as another account
   }
 })
 
+test('replay budget charges parallel calls once, evicts cold bundles and frees idle storage', async t => {
+  const { CopilotReplay } = await import('../src/providers/copilot-replay.js')
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_000_000 })
+  const items = [{ type: 'reasoning' as const, id: 'r1', encrypted_content: 'x'.repeat(100), summary: ['中文'] }]
+  const bytes = Buffer.byteLength(JSON.stringify(items))
+  const replay = new CopilotReplay(2 * bytes)
+  const minute = 60_000
+  assert.ok(replay.capture('a', ['1', '2', '2'], items))
+  assert.equal(replay.retainedBytes, bytes)
+  assert.equal(replay.get('a', '1'), replay.get('a', '2'))
+  replay.capture('b', ['3'], items)
+  t.mock.timers.tick(minute)
+  assert.ok(replay.get('a', '1'))
+  replay.capture('c', ['4'], items)
+  assert.equal(replay.get('b', '3'), undefined)
+  assert.equal(replay.retainedBytes, 2 * bytes)
+  assert.equal(replay.capture('a', ['1'], [{ ...items[0], encrypted_content: 'x'.repeat(500) }]), false)
+  assert.equal(replay.get('a', '1'), undefined)
+  assert.ok(replay.get('a', '2'))
+  t.mock.timers.tick(29 * minute)
+  assert.equal(replay.retainedBytes, 2 * bytes)
+  t.mock.timers.tick(minute)
+  assert.equal(replay.retainedBytes, 0)
+  for (let i = 0; i < 1000; i++) replay.capture(`s${i}`, ['a'], items)
+  assert.equal(replay.retainedBytes, 2 * bytes)
+  replay.clear()
+  assert.equal(replay.retainedBytes, 0)
+})
+
+test('replay call and scope limits release overwritten bundles exactly once', async () => {
+  const { CopilotReplay } = await import('../src/providers/copilot-replay.js')
+  const replay = new CopilotReplay()
+  const items = [{ type: 'reasoning' as const, id: 'x', encrypted_content: 'sample' }]
+  const bytes = Buffer.byteLength(JSON.stringify(items))
+  for (let i = 0; i < 40; i++) {
+    for (let j = 0; j < 80; j++) replay.capture(String(i), [String(j)], items)
+  }
+  assert.equal(replay.retainedBytes, 32 * 64 * bytes)
+  assert.equal(replay.get('7', '79'), undefined)
+  assert.equal(replay.get('8', '15'), undefined)
+  assert.ok(replay.get('8', '16'))
+  replay.clear()
+})
+
+for (const switched of [false, true]) test(`Copilot 401 retry stays within the original GitHub login (changed=${switched})`, async t => {
+  const { tokens, swap } = swappableTokens(copilotSession)
+  const adapter = responsesAdapter(tokens)
+  let sent = 0
+  t.mock.method(globalThis, 'fetch', async (url: RequestInfo | URL) => {
+    if (String(url) === VSCODE_RELEASES_URL) return new Response('["1.9.9"]')
+    if (++sent !== 1) return new Response(COMPLETED_SSE)
+    swap({ ...copilotSession, accessToken: 'replacement', refreshToken: switched ? 'other-login' : copilotSession.refreshToken })
+    return new Response(null, { status: 401 })
+  })
+  const run = async () => { for await (const _ of adapter.stream(STREAM_OPTIONS)) { /* drain */ } }
+  if (switched) await assert.rejects(run(), { code: 'ABORTED' })
+  else await run()
+  assert.equal(sent, switched ? 1 : 2)
+})
+
+test('a Copilot response finishing after an auth change cannot repopulate cleared replay', async () => {
+  const { calls, restore } = recordingSseFetch([reasoningToolCallSse('ENC1'), COMPLETED_SSE])
+  const adapter = responsesAdapter()
+  const original = globalThis.fetch
+  const opts = { ...STREAM_OPTIONS, sessionId: SessionId('old-turn') }
+  try {
+    globalThis.fetch = async (url, init) => {
+      const response = await original(url, init)
+      if (String(url) !== VSCODE_RELEASES_URL) adapter.clearReplayState()
+      return response
+    }
+    for await (const _ of adapter.stream(opts)) { /* drain the old turn */ }
+    globalThis.fetch = original
+    for await (const _ of adapter.stream({ ...opts, messages: toolRoundTripHistory() })) { /* inspect body below */ }
+    assert.deepEqual(replayedEncrypted(inputOf(calls, 1)), [])
+  } finally { restore() }
+})
+
 test('clearReplayState drops captured entries (the auth-transition hook)', async () => {
   // index.ts invokes this on every copilot auth transition; even with the
   // SAME account re-logging-in (identical scope), memory holds no replay

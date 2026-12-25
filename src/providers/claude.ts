@@ -1094,12 +1094,15 @@ export class ClaudeAdapter extends LlmAdapter {
   private async *streamCore(options: GenerateOptions, account?: string): AsyncIterable<StreamChunk> {
     const watchdog = idleWatchdog(options.signal, this.options.streamIdleTimeoutMs)
     try {
+      account ??= await this.options.tokens.defaultAccount()
       let session = await this.options.tokens.session(account)
-      const accountKey = account ?? await this.options.tokens.defaultAccount() ?? 'default'
+      const accountKey = account ?? 'default'
       let replayThinking = true
       let allowFast = !this.fastCoolingDown(accountKey, options.model)
       let sent = await this.request(options, session, watchdog.signal, replayThinking, allowFast)
       if (sent.response.status === 401) {
+        await sent.response.body?.cancel().catch(() => {})
+        watchdog.signal.throwIfAborted()
         session = await this.options.tokens.session(account, true)
         sent = await this.request(options, session, watchdog.signal, replayThinking, allowFast)
       }
@@ -1133,7 +1136,10 @@ export class ClaudeAdapter extends LlmAdapter {
       if (sent.response.body === null) {
         throw new LlmError('claude API returned no response body', EMPTY_RESPONSE_CODE)
       }
-      yield* streamAnthropic(sent.response.body, () => { watchdog.pulse() }, sent.binding)
+      for await (const chunk of streamAnthropic(sent.response.body, watchdog.pulse, sent.binding)) {
+        watchdog.signal.throwIfAborted()
+        yield chunk
+      }
     } catch (error: unknown) {
       throw mapFetchFailure('claude API', error, watchdog, options.signal)
     } finally {
