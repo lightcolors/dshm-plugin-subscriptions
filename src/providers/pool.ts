@@ -66,7 +66,22 @@ export interface PoolAdapterOptions {
 /** Bound on sticky-session memory; oldest entries evict past it. */
 const STICKY_SESSION_LIMIT = 1000
 
-/** Display form of one member (account shown when pinned). */
+// Warnings reach the host logger. Keep account/model keys, error messages,
+// request IDs and unrecognized upstream codes out of it, including warnOnce.
+const logCodes = new Set(['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', 'RATE_LIMIT', 'QUOTA',
+  'TRANSPORT', 'SERVER', 'TIMEOUT', 'STREAM_CLOSED', 'MALFORMED_RESPONSE', 'NO_ADAPTER',
+  'CONTEXT_WINDOW_EXCEEDED', EMPTY_RESPONSE_CODE, GOOGLE_ALLOWANCE_LIMIT_CODE])
+function logCode(code: string): string {
+  return logCodes.has(code) ? code : 'OTHER'
+}
+
+function failureSummary(error: unknown): string {
+  if (!(error instanceof LlmError)) return 'OTHER'
+  const status = error.failure.status
+  return logCode(error.code) + (status !== undefined && Number.isInteger(status) && status >= 400 && status < 600 ? ` HTTP ${status}` : '')
+}
+
+/** Caller-facing display only (account shown when pinned). */
 function memberLabel(member: PoolMemberRef): string {
   return member.account === undefined
     ? `${member.provider}/${member.model}`
@@ -136,7 +151,7 @@ export class PoolAdapter extends LlmAdapter {
         return pools
       })
       .finally(() => {
-        this.poolsInflight = undefined
+        if (this.generation === gen) this.poolsInflight = undefined
       })
     return this.poolsInflight
   }
@@ -148,7 +163,7 @@ export class PoolAdapter extends LlmAdapter {
       if (members.length === 0) continue
       const owner = members[0].provider
       const key = poolKey(owner, id)
-      if (pools.has(key)) this.warnOnce(`tier pool "${id}" overrides the account pool of the same id under ${owner}`)
+      if (pools.has(key)) this.warnOnce(`tier pool overrides the account pool of the same id under ${owner}`)
       pools.set(key, { members, extra: true })
     }
     return this.usable(pools)
@@ -235,8 +250,7 @@ export class PoolAdapter extends LlmAdapter {
         signal?.throwIfAborted()
         lastFailure = error
         this.warnOnce(
-          `pool "${model}": member ${memberLabel(member)} failed to resolve`
-          + ` (${error instanceof Error ? error.message : String(error)}); excluding it`,
+          `pool: ${member.provider} member failed to resolve (${failureSummary(error)}); excluding it`,
         )
       }
     }
@@ -291,6 +305,7 @@ export class PoolAdapter extends LlmAdapter {
       )[Symbol.asyncIterator]()
       let first: IteratorResult<StreamChunk>
       const leadingUsage: StreamChunk[] = []
+      const attempt = this.options.health.beginAttempt(member.provider, member.account)
       try {
         first = await iterator.next()
         // Usage is metadata, not delivered model content. Empty completions
@@ -306,14 +321,16 @@ export class PoolAdapter extends LlmAdapter {
           const failure = first.value.reason.failure
           throw llmErrorFromFailure(failure)
         }
+        if (attempt.current()) this.remember(options.model, options.sessionId, member)
       } catch (error: unknown) {
         try { await iterator.return?.() } catch { /* preserve the attempt failure */ }
         options.signal?.throwIfAborted()
         const classification = classifyPoolFailure(error, member.provider)
         if (classification.action === 'throw') throw error
         const failedAt = Date.now()
-        if ('cooldownMs' in classification) {
-          if (classification.scope === 'account') rejectedAccounts.add(account)
+        // Keep failover local to this request, but never penalize a new login.
+        if ('scope' in classification && classification.scope === 'account') rejectedAccounts.add(account)
+        if (attempt.current() && 'cooldownMs' in classification) {
           this.options.health.markUnavailable(
             classification.scope === 'account' ? account : memberKey(member.provider, member.account, member.model),
             classification.cooldownMs,
@@ -337,15 +354,15 @@ export class PoolAdapter extends LlmAdapter {
         }
         if (tried < candidates.length) {
           this.options.onWarn(
-            `pool "${options.model}": ${memberLabel(member)} failed before any output`
-            + ` (${describeFailure(error)}); trying the next member`,
+            `pool: ${member.provider} failed before any output (${failureSummary(error)}); trying the next member`,
           )
         }
         lastFailure = { member, error }
         if (error instanceof LlmError && error.code === EMPTY_RESPONSE_CODE) emptied.push(member)
         continue
+      } finally {
+        attempt.end()
       }
-      this.remember(options.model, options.sessionId, member)
       // Past the first content chunk there is no clean attempt boundary: whatever
       // the member does next (including failing) reaches the caller as-is.
       // The finally closes the member stream when the CALLER walks away
@@ -353,9 +370,14 @@ export class PoolAdapter extends LlmAdapter {
       // closure the way `yield*` would, and a half-consumed member stream
       // must not linger holding its connection.
       try {
-        yield* leadingUsage
+        for (const usage of leadingUsage) {
+          options.signal?.throwIfAborted()
+          yield usage
+        }
+        options.signal?.throwIfAborted()
         yield first.value
         for (let next = await iterator.next(); next.done !== true; next = await iterator.next()) {
+          options.signal?.throwIfAborted()
           yield next.value
         }
       } finally {
@@ -417,7 +439,7 @@ export class PoolAdapter extends LlmAdapter {
       })
       quotas.set(member, quota)
       if (target && quota.freshEvidence && !quota.exhausted && health.releaseQuotaRecord(target.key, target.id)) {
-        this.options.onWarn(`pool: released ${memberLabel(member)} from a quota cooldown — the usage snapshot still reports available quota`)
+        this.options.onWarn(`pool: released ${member.provider} member from a quota cooldown — the usage snapshot still reports available quota`)
       }
     })
     await Promise.all([...scoreHealthy, ...checkParked])
@@ -482,7 +504,7 @@ export class PoolAdapter extends LlmAdapter {
     const message = `pool "${poolId}": all currently usable accounts have exhausted subscription quota (>=100% in an applicable window) and have no remaining Codex credits.`
       + ' Request stopped. Wait for a quota reset, add credits, or refresh this account’s usage in Settings > Subscriptions after using a reset card.'
       + ' 订阅额度已耗尽且没有剩余 Codex credits，已停止请求。补充 credits 或使用重置卡后，请在设置 → 订阅中刷新对应账号的用量。'
-    this.options.onWarn(message)
+    this.options.onWarn('pool: all currently usable accounts have exhausted subscription quota and have no remaining Codex credits')
     return new LlmError(message, QUOTA_EXCEEDED_CODE)
   }
 
@@ -545,7 +567,7 @@ export class PoolAdapter extends LlmAdapter {
         ? localRetryUntil - now
         : undefined
     if (pool.length === 1 && last !== undefined && last.error instanceof LlmError) {
-      this.options.onWarn(`pool "${model}": ${memberLabel(last.member)} failed (${describeFailure(last.error)})`)
+      this.options.onWarn(`pool: ${last.member.provider} failed (${failureSummary(last.error)})`)
       if (last.error.failure.providerRetryAfterMs === undefined && cooling !== undefined && retryAfterMs !== undefined) {
         return llmErrorFromFailure(
           { ...last.error.failure, providerRetryAfterMs: retryAfterMs },
@@ -578,7 +600,7 @@ export class PoolAdapter extends LlmAdapter {
     }
     const failure = last?.error instanceof LlmError ? last.error.failure : undefined
     const status = failure?.status ?? allowance?.status
-    this.options.onWarn(message)
+    this.options.onWarn(`pool exhausted: ${tried} of ${pool.length} member(s) tried (${logCode(code)})${recovers}`)
     return llmErrorFromFailure({ message, code,
       ...retryAfterMs === undefined ? {} : { providerRetryAfterMs: retryAfterMs },
       ...status === undefined ? {} : { status },

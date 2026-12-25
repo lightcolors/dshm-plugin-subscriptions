@@ -115,6 +115,10 @@ test('freshness messages distinguish unsupported, empty, failed and legacy data 
     assert.equal(usageFreshnessText({ supported: true, windows: [] }, false, t), t('usageEmpty'))
     assert.equal(usageFreshnessText(undefined, true, t), t('quotaFailedNoData'))
     const legacy = { supported: true, windows, receivedAt: 1000 }
+    const delayed = { ...legacy, timeoutStreak: 1, refreshFailed: true, retryAt: 2000 }
+    const note = usageFreshnessText(delayed, false, t)
+    assert.ok(note.includes(t('quotaDelayed')) && note.includes(t('quotaRetryAt', { date: new Date(2000).toLocaleString() })))
+    assert.equal(markUsageRefreshFailed(delayed).timeoutStreak, undefined)
     assert.equal(usageFreshnessText(legacy, false, t), t('quotaReceivedAt', { date: new Date(1000).toLocaleString() }))
     assert.equal(usageFreshnessText({ ...legacy, fetchedAt: 200 }, false, t), t('quotaFetchedAt', { date: new Date(200).toLocaleString() }))
     for (const invalid of [null, NaN, Infinity, -1]) {

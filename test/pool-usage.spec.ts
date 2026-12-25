@@ -13,13 +13,81 @@ import { LlmError } from '@deepseek-ai/dsh-llm'
 import { OAuthEndpointError } from '../src/providers/common.js'
 import type { ProviderUsage } from '../src/providers/common.js'
 import { BADGE_FORCE_MIN_INTERVAL_MS } from '../src/usage/refresh-policy.js'
-import { normalizedWindowUrgency, PoolUsageTracker } from '../src/providers/pool-usage.js'
+import { normalizedWindowUrgency, pollUsage, PoolUsageTracker } from '../src/providers/pool-usage.js'
 import type { ProviderId } from '../src/auth/store.js'
 
 const MEMBER = { provider: 'claude' as const, account: 'a1', model: 'claude-opus-5' }
 const CODEX_MEMBER = { provider: 'codex' as const, account: 'a1', model: 'gpt-5.4' }
 
 const OK_USAGE: ProviderUsage = { supported: true, windows: [{ kind: 'session', usedPercent: 10 }] }
+
+test('a 12s usage response survives a 10s routing deadline and updates the shared cache once', async t => {
+  const deadlines = new Map<number, AbortController>()
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const controller = new AbortController()
+    deadlines.set(ms, controller)
+    return controller.signal
+  })
+  const reply = Promise.withResolvers<ProviderUsage>()
+  const { tracker, calls } = trackerOf(() => pollUsage(() => reply.promise))
+  const routing = tracker.quotaFor(MEMBER)
+  const display = tracker.displaySnapshotFor('claude', 'a1')
+  await Promise.resolve()
+  deadlines.get(10_000)!.abort(new DOMException('route wait', 'TimeoutError'))
+  assert.equal((await routing).fetchedAt, 0)
+  assert.equal(deadlines.get(25_000)!.signal.aborted, false)
+  reply.resolve(OK_USAGE)
+  assert.equal((await display).refreshFailed, false)
+  assert.equal((await tracker.quotaFor(MEMBER)).freshEvidence, true)
+  assert.equal(calls.count, 1)
+})
+
+test('a non-cooperative poll is bounded even with no previous quota', async t => {
+  const controller = new AbortController()
+  t.mock.method(AbortSignal, 'timeout', () => controller.signal)
+  const { tracker, calls } = trackerOf(() => pollUsage(() => new Promise(() => {})))
+  const pending = tracker.displaySnapshotFor('claude', 'a1')
+  await Promise.resolve()
+  controller.abort(new DOMException('deadline', 'TimeoutError'))
+  await assert.rejects(pending, { name: 'TimeoutError' })
+  await assert.rejects(tracker.displaySnapshotFor('claude', 'a1', true), { name: 'TimeoutError' })
+  assert.equal(calls.count, 1)
+})
+
+test('a timeout retries after one minute only once, preserving exhausted state and upstream cooldowns', async t => {
+  let now = 1_800_000_000_000
+  t.mock.method(Date, 'now', () => now)
+  let failure: Error | undefined
+  const { tracker, calls } = trackerOf(async () => {
+    if (failure) throw failure
+    return { supported: true, windows: [{ kind: 'weekly', usedPercent: 100 }] }
+  })
+  const show = () => tracker.displaySnapshotFor('codex', 'a1', true)
+  const first = await show()
+  failure = new DOMException('slow', 'TimeoutError')
+  now += 1000
+  const stale = await show()
+  assert.equal(stale.timeoutStreak, 1)
+  assert.equal(stale.retryAt, now + 60_000)
+  assert.equal(stale.fetchedAt, first.fetchedAt)
+  assert.equal(stale.stale, true)
+  assert.equal(stale.refreshFailed, true)
+  assert.equal((await tracker.quotaFor(CODEX_MEMBER)).exhausted, true)
+  now += 59_999
+  assert.deepEqual(await show(), stale)
+  assert.equal(calls.count, 2)
+  now++
+  const repeated = await show()
+  assert.equal(repeated.timeoutStreak, 2)
+  assert.equal(repeated.retryAt, now + 300_000)
+  now += 300_000
+  failure = undefined
+  assert.equal((await show()).timeoutStreak, undefined)
+  failure = new OAuthEndpointError('rate limit', 429, undefined, 700_000)
+  const limited = await show()
+  assert.equal(limited.retryAt, now + 700_000)
+  assert.equal(limited.timeoutStreak, undefined)
+})
 
 /** A tracker whose sole fetcher counts calls and answers from a script. */
 function trackerOf(

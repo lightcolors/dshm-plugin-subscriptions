@@ -19,6 +19,7 @@ import {
   recordAccountRefreshResults,
   recordStatusRefreshError,
   resolveUsageRefreshFailure,
+  usageRetryAt,
   SharedUsageRefresh,
   USAGE_REFRESH,
   UsageRefreshGate,
@@ -236,8 +237,28 @@ test('EP: an ineligible click during a plain refresh joins it and resolves with 
 function usageRefreshFailure(results: Parameters<typeof recordAccountRefreshResults>[1], fallback: string = en.usageBadgeLatestQuotaUnavailable) {
   const state = recordAccountRefreshResults(results.map((_, index) => String(index)), results)
   const failure = resolveUsageRefreshFailure(state)
+  if (failure?.kind === 'delayed') return en.quotaDelayed
   return failure?.kind === 'unavailable' ? fallback : failure?.message
 }
+
+test('only the first timeout with a prior window is delayed; hard errors always win', () => {
+  const usage = { refreshFailed: true, timeoutStreak: 1, windows: [{}], retryAt: 1000 }
+  const slow = { status: 'fulfilled' as const, value: { usage } }
+  const repeated = { ...usage, timeoutStreak: 2 }
+  const failed = { status: 'fulfilled' as const, value: { usage: repeated } }
+  const cold = { ...usage, windows: [] }
+  assert.equal(usageRefreshFailure([slow]), en.quotaDelayed)
+  assert.equal(usageRefreshFailure([slow, failed]), en.usageBadgeLatestQuotaUnavailable)
+  assert.equal(usageRefreshFailure([failed, slow]), en.usageBadgeLatestQuotaUnavailable)
+  assert.equal(usageRefreshFailure([{ status: 'fulfilled', value: { usage: cold } }]), en.usageBadgeLatestQuotaUnavailable)
+  assert.equal(usageRefreshFailure([slow, { status: 'rejected', reason: new Error('login required') }]), 'login required')
+  assert.equal(usageRetryAt([undefined, usage, { ...usage, retryAt: 1200 }]), 1200)
+  assert.equal(usageRetryAt([cold, repeated, { refreshFailed: false }, { ...usage, retryAt: NaN }]), undefined)
+  const state = recordAccountRefreshResults(['p:a'], [slow])
+  const reconcile = (cached: typeof usage) => resolveUsageRefreshFailure(reconcileUsageRefreshErrors(state, new Set(['p:a']), () => cached))
+  assert.equal(reconcile(repeated)?.kind, 'unavailable')
+  assert.equal(reconcile({ ...usage, refreshFailed: false }), undefined)
+})
 
 test('EP: usageRefreshFailure — every account fulfilled (or none listed) is a success', () => {
   assert.equal(usageRefreshFailure([]), undefined)
