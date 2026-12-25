@@ -258,14 +258,20 @@ export function idleWatchdog(caller: AbortSignal | undefined, timeoutMs: number)
   let expired = false
   let timer: ReturnType<typeof setTimeout> | undefined
   const arm = (): void => {
+    // A late frame cannot turn an earlier cancellation into an idle timeout.
+    if (controller.signal.aborted) return
     if (timer !== undefined) clearTimeout(timer)
     timer = setTimeout(() => {
       expired = true
+      caller?.removeEventListener('abort', onCallerAbort)
       controller.abort(new Error(`stream idle timeout after ${String(timeoutMs)}ms`))
     }, timeoutMs)
     timer.unref()
   }
-  const onCallerAbort = (): void => controller.abort(caller?.reason)
+  const onCallerAbort = (): void => {
+    clearTimeout(timer)
+    controller.abort(caller?.reason)
+  }
   if (caller?.aborted === true) controller.abort(caller.reason)
   else caller?.addEventListener('abort', onCallerAbort, { once: true })
   arm()
@@ -393,9 +399,16 @@ export interface TokenManagerOptions<S extends TimedSession> {
  * with a re-login hint; transient failures fall back to a still-valid token.
  */
 export class TokenManager<S extends TimedSession> {
-  private inflight: Promise<S> | undefined
-  /** The session whose refresh token the in-flight refresh is spending. */
-  private attempted: S | undefined
+  /** Undefined result means a replacement login won the refresh race. */
+  private inflight: Promise<S | undefined> | undefined
+  private refreshState: RefreshState | undefined
+
+  /** Read-only telemetry: one result per shared refresh, never a token or an exception. */
+  refreshSnapshot(): RefreshState | undefined {
+    return this.refreshState && { ...this.refreshState }
+  }
+
+  clearRefreshSnapshot(): void { this.refreshState = undefined }
 
   constructor(private readonly options: TokenManagerOptions<S>) {
     this.options = options
@@ -441,29 +454,21 @@ export class TokenManager<S extends TimedSession> {
       this.inflight = undefined
     })
     try {
-      return await this.inflight
+      const result = await this.inflight
+      if (result !== undefined) return result
+      // Proactive readers can start with the new session. A 401 retry must
+      // not replay the previous login's request under a different credential.
+      const replacement = forceRefresh ? undefined : await this.options.load()
+      if (replacement && replacement.expiresAt > Date.now()) return replacement
+      throw new LlmError(`${this.options.displayName} sign-in changed during token refresh`, 'MISSING_CREDENTIAL')
     } catch (error) {
-      if (this.options.isPermanent(error)) {
-        // A re-login may have landed while this refresh was failing: its
-        // session carries a different refresh token, and deleting it would
-        // log out an account that just signed in. Serve it instead.
-        const attempted = this.attempted
-        const stored = await this.options.load()
-        if (stored !== undefined && attempted !== undefined && stored.refreshToken !== attempted.refreshToken) {
-          return stored
-        }
-        await this.options.remove(attempted)
-        this.options.onRemoved?.()
-        throw new LlmError(
-          `${this.options.displayName} login expired or was revoked; log in again via Settings → Subscriptions`,
-          'INVALID_CREDENTIAL',
-          { cause: error },
-        )
-      }
-      if (error instanceof LlmError && error.code === 'MISSING_CREDENTIAL') throw error
+      if (error instanceof LlmError && (error.code === 'MISSING_CREDENTIAL' || error.code === 'INVALID_CREDENTIAL')) throw error
       if (!forceRefresh && session.expiresAt > Date.now()) {
-        // Transient refresh failure with a still-valid token: use it.
-        return session
+        // Transient fallback only while this exact login is still present.
+        const stored = await this.options.load()
+        if (stored && stored.accessToken === session.accessToken && stored.refreshToken === session.refreshToken
+          && stored.expiresAt > Date.now()) return stored
+        throw new LlmError(`${this.options.displayName} sign-in changed during token refresh`, 'MISSING_CREDENTIAL')
       }
       throw error instanceof LlmError
         ? error
@@ -471,27 +476,62 @@ export class TokenManager<S extends TimedSession> {
     }
   }
 
-  private async doRefresh(session: S): Promise<S> {
+  private async doRefresh(session: S): Promise<S | undefined> {
     // A concurrent caller may have refreshed while this one waited: re-read
     // the store and skip the round trip when the stored session is fresh.
     const current = await this.options.load()
-    if (current !== undefined
-      && current.accessToken !== session.accessToken
-      && current.expiresAt - Date.now() > this.options.preemptMs) {
+    if (!current) throw new LlmError(`${this.options.displayName} account signed out during refresh`, 'MISSING_CREDENTIAL')
+    if (current.accessToken !== session.accessToken && current.expiresAt - Date.now() > this.options.preemptMs) {
       return current
     }
-    const attempted = current ?? session
-    this.attempted = attempted
-    const next = await this.options.refresh(attempted)
-    await this.options.save(next, attempted)
+    const pending = { state: 'refreshing' as const, at: Date.now() }
+    this.refreshState = pending
+    let outcome: RefreshState['state'] = 'failed'
+    try {
+      const next = await this.refreshCurrent(current)
+      if (next === undefined) {
+        if (this.refreshState === pending) this.clearRefreshSnapshot()
+      } else outcome = 'succeeded'
+      return next
+    } finally {
+      // A logout or replacement login may have cleared the old operation.
+      if (this.refreshState === pending) this.refreshState = { state: outcome, at: Date.now() }
+    }
+  }
+
+  private async refreshCurrent(current: S): Promise<S | undefined> {
+    let next: S
+    try {
+      next = await this.options.refresh(current)
+    } catch (error) {
+      if (!this.options.isPermanent(error)) throw error
+      // Run revocation once inside the shared promise. A replacement login
+      // may reuse the same refresh token while rotating its access token.
+      const stored = await this.options.load()
+      if (!stored) throw new LlmError(`${this.options.displayName} account signed out during refresh`, 'MISSING_CREDENTIAL')
+      if (stored.accessToken !== current.accessToken || stored.refreshToken !== current.refreshToken) return undefined
+      await this.options.remove(current)
+      this.options.onRemoved?.()
+      throw new LlmError(
+        `${this.options.displayName} login expired or was revoked; log in again via Settings → Subscriptions`,
+        'INVALID_CREDENTIAL',
+        { cause: error },
+      )
+    }
+    await this.options.save(next, current)
     return next
   }
+}
+
+export interface RefreshState {
+  state: 'refreshing' | 'succeeded' | 'failed'
+  at: number
 }
 
 /** Fetch signature adapters accept for discovery calls (injectable for tests). */
 export type FetchFn = typeof fetch
 
-/** Bound on one account catalog fetch or usage poll — a hang must not block the picker. */
+/** Bound on one account catalog fetch — a hang must not block the picker. */
 export const DISCOVERY_TIMEOUT_MS = 10_000
 
 /** Cancel one caller's wait without cancelling catalog work shared with other callers. */
@@ -586,6 +626,8 @@ export interface ProviderUsage {
   staleAt?: number
   stale?: boolean
   refreshFailed?: boolean
+  /** Consecutive usage timeouts, only on a failed display snapshot. */
+  timeoutStreak?: number
   retryAt?: number
 
   /** False when the provider has no usage endpoint (grok); windows are absent then. */

@@ -149,9 +149,9 @@ export class AccountTokenManager<S extends TimedSession> {
       list: () => listAccounts(provider) as Promise<AccountEntry<S>[]>,
       get: account => getAccountSession(provider, account) as Promise<S | undefined>,
       save: (account, session, attempted) =>
-        saveAccountSession(provider, account, session as never, undefined, provider === 'google-ai-ultra' ? attempted : undefined),
+        saveAccountSession(provider, account, session as never, undefined, attempted),
       remove: (account, attempted) => deleteAccountSession(provider, account, undefined,
-        provider === 'google-ai-ultra' && attempted
+        attempted
           ? current => current.accessToken === attempted.accessToken && current.refreshToken === attempted.refreshToken
           : undefined),
       resolve: account => resolveAccountKey(provider, account),
@@ -198,30 +198,76 @@ export class AccountTokenManager<S extends TimedSession> {
     return (await this.peek(account)) !== undefined
   }
 
+  /** Canonical keys from the status list only. Do not resolve aliases or load credentials. */
+  refreshSnapshot(account: string) { return this.managers.get(account)?.refreshSnapshot() }
+
+  clearRefreshSnapshot(account?: string): void {
+    if (account !== undefined) this.managers.get(account)?.clearRefreshSnapshot()
+    else for (const manager of this.managers.values()) manager.clearRefreshSnapshot()
+  }
+
+  /** A new login must not join the previous login's refresh, even for the same key. */
+  invalidate(account?: string): void {
+    this.clearRefreshSnapshot(account)
+    if (account === undefined) this.managers.clear()
+    else this.managers.delete(account)
+  }
+
   /** The TokenManager bound to one account (created lazily, then cached). */
   tokensFor(account: string): TokenManager<S> {
     let manager = this.managers.get(account)
     if (manager === undefined) {
       const io = this.io
       let boundAccount = account
+      let known = false
+      const requireCurrent = () => {
+        if (this.managers.get(boundAccount) !== manager) throw this.missingCredential()
+      }
       manager = new TokenManager<S>({
         displayName: this.options.displayName,
         ...this.options.makeOptions(account),
-        load: () => io.get(boundAccount),
+        load: async () => {
+          requireCurrent()
+          const session = await io.get(boundAccount)
+          requireCurrent()
+          // Evict unknown keys. Leave a previously loaded account to its auth
+          // transition so a simultaneous lookup cannot suppress onRemoved.
+          if (session !== undefined) known = true
+          else if (!known) this.managers.delete(boundAccount)
+          return session
+        },
         save: async (session, attempted) => {
+          requireCurrent()
           await io.save(boundAccount, session, attempted)
           const canonical = await this.resolveAccount(boundAccount)
+          requireCurrent()
           if (canonical !== boundAccount) {
             // Move the binding as well as the cache entry: logout can delete
             // aliases, so callbacks must not keep relying on the old key.
             // Retain the manager itself to preserve its in-flight refresh.
+            this.managers.delete(boundAccount)
+            if (this.managers.has(canonical)) {
+              // Another caller already bound the canonical key. Preserve its
+              // lock and serve our grant only if it still owns the login.
+              const current = await io.get(canonical)
+              if (!current || current.accessToken !== session.accessToken || current.refreshToken !== session.refreshToken) {
+                throw this.missingCredential()
+              }
+              return
+            }
             this.managers.set(canonical, manager!)
-            if (this.managers.get(boundAccount) === manager) this.managers.delete(boundAccount)
             boundAccount = canonical
           }
         },
-        remove: attempted => io.remove(boundAccount, attempted),
-        onRemoved: () => { this.options.onAccountRemoved?.(boundAccount) },
+        remove: async attempted => {
+          requireCurrent()
+          await io.remove(boundAccount, attempted)
+        },
+        onRemoved: () => {
+          if (this.managers.get(boundAccount) !== manager) return
+          this.invalidate(boundAccount)
+          this.options.onAccountRemoved?.(boundAccount)
+        },
       })
       this.managers.set(account, manager)
     }

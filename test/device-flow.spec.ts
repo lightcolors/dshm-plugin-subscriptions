@@ -60,6 +60,25 @@ const DEVICE_CODE = {
   expires_in: 60,
 }
 
+test('device flow: cancelling a delayed code request cannot orphan a poll or overwrite a replacement', async () => {
+  const manager = new DeviceFlowManager()
+  const delayed = Promise.withResolvers<Response>()
+  let signal: AbortSignal | undefined
+  const first = spec(async (_, init) => { signal = init?.signal ?? undefined; return delayed.promise })
+  const pending = manager.start('copilot', first)
+  assert.equal(manager.isBusy('copilot'), true)
+  await assert.rejects(manager.start('copilot', first), /in progress/)
+  manager.cancel('copilot')
+  assert.ok(signal?.aborted)
+  const replacement = await manager.start('copilot', spec(fakeFetch({ [DEVICE_CODE_URL]: [DEVICE_CODE] }).fetchFn))
+  delayed.resolve(Response.json(DEVICE_CODE))
+  await assert.rejects(pending, /cancelled/)
+  assert.equal(manager.pending('copilot'), replacement)
+  manager.cancel('copilot')
+  await assert.rejects(replacement.waitToken(), /cancelled/)
+  assert.equal(manager.isBusy('copilot'), false)
+})
+
 test('device flow: pending polls resolve to the access token', async () => {
   const { fetchFn, bodies } = fakeFetch({
     [DEVICE_CODE_URL]: [DEVICE_CODE],
@@ -223,4 +242,3 @@ test('device flow: a transport failure while polling does not end the login', as
   // A dropped poll is not an answer from GitHub, so the login keeps polling.
   assert.equal(await attempt.waitToken(), 'gh-token')
 })
-

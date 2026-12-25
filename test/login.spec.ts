@@ -456,6 +456,24 @@ async function deliverCallback(
   return held
 }
 
+test('disposing a controller during an exchange prevents a stale login and new listener starts', async () => {
+  await inIsolatedHome(async () => {
+    const controller = makeController(() => undefined)
+    const { authorizeUrl } = await controller.login('claude')
+    const held = await deliverCallback(authorizeUrl, 'old-oauth')
+    try {
+      controller.dispose()
+      controller.dispose()
+      held.release()
+      await controller.settled('claude')
+      assert.deepEqual(await listAccounts('claude'), [])
+      await assert.rejects(controller.login('claude'), /cancelled/)
+    } finally {
+      held.restore()
+    }
+  })
+})
+
 test('login(claude): an import beats a token exchange that is still running', async () => {
   await inIsolatedHome(async () => {
     let credentials: ClaudeSession | undefined

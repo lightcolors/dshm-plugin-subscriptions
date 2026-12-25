@@ -122,13 +122,6 @@ function sleep(ms: number, signal: AbortSignal): Promise<void> {
   })
 }
 
-/** Sleep without a cancellation signal (used before an attempt exists). */
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms)
-  })
-}
-
 /** Headers for both RFC 8628 form requests, plus the provider's device headers. */
 function requestHeaders(spec: DeviceFlowSpec): Record<string, string> {
   return {
@@ -149,11 +142,13 @@ function requestHeaders(spec: DeviceFlowSpec): Record<string, string> {
  * @param spec - the flow facts for this provider.
  * @returns the device-code response, once one arrives.
  */
-async function requestDeviceCode(fetchFn: typeof fetch, spec: DeviceFlowSpec): Promise<Response> {
+async function requestDeviceCode(fetchFn: typeof fetch, spec: DeviceFlowSpec, signal: AbortSignal): Promise<Response> {
   for (let attempt = 1; ; attempt += 1) {
+    signal.throwIfAborted()
     try {
       return await fetchFn(spec.deviceCodeUrl, {
         method: 'POST',
+        signal,
         headers: requestHeaders(spec),
         body: new URLSearchParams({
           client_id: spec.clientId,
@@ -162,7 +157,7 @@ async function requestDeviceCode(fetchFn: typeof fetch, spec: DeviceFlowSpec): P
       })
     } catch (error) {
       if (attempt >= DEVICE_CODE_ATTEMPTS) throw error
-      await wait(DEVICE_CODE_BACKOFF_MS * attempt)
+      await sleep(DEVICE_CODE_BACKOFF_MS * attempt, signal)
     }
   }
 }
@@ -173,6 +168,14 @@ async function requestDeviceCode(fetchFn: typeof fetch, spec: DeviceFlowSpec): P
  */
 export class DeviceFlowManager {
   private attempts = new Map<string, DeviceAttempt>()
+  private starting = new Map<string, AbortController>()
+
+  cancel(provider: string): void {
+    const pending = this.starting.get(provider)
+    this.starting.delete(provider)
+    pending?.abort(new Error('login cancelled'))
+    this.attempts.get(provider)?.cancel()
+  }
 
   /**
    * Whether a device-flow attempt is running for one provider.
@@ -180,7 +183,7 @@ export class DeviceFlowManager {
    * @returns true while an attempt is polling.
    */
   isBusy(provider: string): boolean {
-    return this.attempts.has(provider)
+    return this.starting.has(provider) || this.attempts.has(provider)
   }
 
   /**
@@ -201,16 +204,29 @@ export class DeviceFlowManager {
    * @throws when an attempt is already running or the device-code request fails.
    */
   async start(provider: string, spec: DeviceFlowSpec): Promise<DeviceAttempt> {
-    if (this.attempts.has(provider)) {
+    if (this.isBusy(provider)) {
       throw new Error(`a ${provider} login attempt is already in progress`)
     }
+    const controller = new AbortController()
+    this.starting.set(provider, controller)
+    try {
+      return await this.issue(provider, spec, controller)
+    } finally {
+      if (this.starting.get(provider) === controller) this.starting.delete(provider)
+    }
+  }
+
+  private async issue(provider: string, spec: DeviceFlowSpec, controller: AbortController): Promise<DeviceAttempt> {
     const fetchFn = spec.fetchFn ?? proxiedFetch
     const headers = requestHeaders(spec)
-    const response = await requestDeviceCode(fetchFn, spec)
+    const response = await requestDeviceCode(fetchFn, spec, controller.signal)
+    controller.signal.throwIfAborted()
     if (!response.ok) {
+      void response.body?.cancel().catch(() => {})
       throw new Error(`${provider} device-code request failed (HTTP ${String(response.status)})`)
     }
     const wire = await response.json() as DeviceCodeWire
+    controller.signal.throwIfAborted()
     if (typeof wire.device_code !== 'string' || wire.device_code.length === 0
       || typeof wire.user_code !== 'string' || wire.user_code.length === 0
       || typeof wire.verification_uri !== 'string' || wire.verification_uri.length === 0) {
@@ -227,7 +243,6 @@ export class DeviceFlowManager {
       ? wire.expires_in
       : DEFAULT_EXPIRES_IN_SEC
 
-    const controller = new AbortController()
     let resolveTokens!: (tokens: DeviceTokenSet) => void
     let rejectTokens!: (error: Error) => void
     const tokensPromise = new Promise<DeviceTokenSet>((resolve, reject) => {
