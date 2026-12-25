@@ -6,3 +6,8 @@ overlay.yml
 .DS_Store
 .pnpm-store
 .worktrees
+
+# Device screenshots and session logs can contain account identifiers.
+/releases/*/evidence/
+/releases/*/G-acceptance.zh.md
+/releases/*/G-verification.zh.md
