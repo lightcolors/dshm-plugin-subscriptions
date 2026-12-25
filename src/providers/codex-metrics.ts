@@ -23,6 +23,9 @@ export interface CodexEvent {
   frames?: number
   closeCode?: number
   partial?: boolean
+  incremental?: boolean
+  reused?: boolean
+  protectionSeconds?: number
   status?: number
   code?: string
 }
@@ -112,6 +115,13 @@ export class CodexMetrics {
     if (frames !== undefined && count(frames)) record.frames = frames
     if (closeCode !== undefined && count(closeCode) && closeCode >= 1000 && closeCode <= 4999) record.closeCode = closeCode
     if (typeof partial === 'boolean') record.partial = partial
+    if (kind === 'closed') {
+      if (typeof details.incremental === 'boolean') record.incremental = details.incremental
+      if (typeof details.reused === 'boolean') record.reused = details.reused
+    }
+    if (kind === 'protect' && details.protectionSeconds !== undefined && count(details.protectionSeconds)) {
+      record.protectionSeconds = details.protectionSeconds
+    }
     if (status !== undefined && count(status) && status >= 400 && status < 600) record.status = status
     if (typeof code === 'string') record.code = safeCodes.has(code) ? code : 'OTHER'
     if (kind === 'zstdRejected') this.wire.zstdRejected++

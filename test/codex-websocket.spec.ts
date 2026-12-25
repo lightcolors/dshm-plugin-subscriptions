@@ -158,7 +158,7 @@ test('Codex diagnostics preserve one structured close without payloads and obser
   const opts = { ...first, sessionId: sid('private-session'), messages: [user('private-prompt')] }
   await assert.rejects(run(opts, 'private-account'), { code: 'STREAM_CLOSED' })
   const state = adapter.diagnostics()!
-  assert.deepEqual(state.recent, [{ kind: 'closed', at: now, frames: 2, closeCode: 1006, partial: true }])
+  assert.deepEqual(state.recent, [{ kind: 'closed', at: now, frames: 2, closeCode: 1006, partial: true, incremental: false, reused: false }])
   assert.deepEqual([state.openSockets, state.bypassRoutes, state.protectedRoutes], [0, 1, 0])
   assert.doesNotMatch(JSON.stringify(state), /synthetic|fixture|private-|WebSocket closed/)
   assert.deepEqual(adapter.diagnostics(), state)
@@ -554,8 +554,115 @@ test('Codex never sends an HTTP fallback on ambiguous close, partial stream, bad
   assert.ok(peers.every(p => p.readyState === WebSocket.CLOSED))
 })
 
-test('Codex close after an incremental send never replays; the next call uses full SSE once', async t => {
+test('Codex zero-frame 1006 protects full requests across turns, escalates on probe loss and resets on success', async t => {
+  const { run, adapter, behavior, http, sent, openings } = await fixture(t)
+  const reply = behavior.reply
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  behavior.reply = p => { p.onerror?.(); p.onclose?.({ code: 1006, reason: 'private text' }) }
+  await assert.rejects(run(), { code: 'STREAM_CLOSED', message: /Not replayed.*120s/ })
+  assert.deepEqual(adapter.diagnostics()?.recent, [
+    { kind: 'protect', at: now, protectionSeconds: 120 },
+    { kind: 'closed', at: now, frames: 0, closeCode: 1006, partial: false, incremental: false, reused: false },
+  ])
+  assert.deepEqual([http.length, sent.length], [0, 1])
+  await run()
+  now += 60_000
+  await run(next)
+  now += 59_999
+  await run(first)
+  assert.deepEqual([openings.length, http.length, sent.length], [1, 3, 1])
+  assert.equal(adapter.diagnostics()?.protectUntil, now + 1)
+  now++
+  assert.equal(adapter.diagnostics()?.protectedRoutes, 0)
+  assert.equal(openings.length, 1, 'no background probe')
+  await assert.rejects(run(next), { code: 'STREAM_CLOSED' })
+  assert.deepEqual([http.length, sent.length], [3, 2])
+  assert.equal(adapter.diagnostics()?.protectUntil, now + 300_000)
+  assert.equal(adapter.diagnostics()?.recent[0].protectionSeconds, 300)
+  behavior.reply = reply
+  now += 299_999
+  await run()
+  now++
+  await run()
+  assert.equal(adapter.diagnostics()?.recent[0].kind, 'restored')
+  await run(next)
+  assert.equal(sent.at(-1)?.previous_response_id, 'response-1')
+  assert.deepEqual([openings.length, http.length, sent.length], [3, 4, 4])
+})
+
+test('Codex protects on an error without a close code, but not on a normal close or a received frame', async t => {
+  const { run, adapter, behavior, sent, http } = await fixture(t, 'websocket')
+  await run()
+  behavior.reply = p => p.onerror?.()
+  await assert.rejects(run(), { code: 'STREAM_CLOSED' })
+  const state = adapter.diagnostics()!
+  assert.equal(state.protectedRoutes, 1)
+  const event = state.recent.find(e => e.kind === 'closed')!
+  assert.deepEqual([event.closeCode, event.reused, event.incremental], [undefined, true, false])
+  await run(); await run()
+  assert.deepEqual([sent.length, http.length], [2, 2])
+  adapter.clearConnections('a')
+  behavior.reply = p => p.onclose?.({ code: 1000, reason: '' })
+  await assert.rejects(run(), { code: 'STREAM_CLOSED' })
+  behavior.reply = p => { p.emit({ type: 'response.created' }); p.onclose?.({ code: 1006, reason: '' }) }
+  await assert.rejects(run(next, 'b'), { code: 'STREAM_CLOSED' })
+  const normal = adapter.diagnostics()!
+  assert.deepEqual([normal.protectedRoutes, normal.bypassRoutes], [0, 2])
+})
+
+test('Codex repeated early loss and recovery keep route state and connection count bounded', async t => {
+  const { run, adapter, behavior, http, sent, peers } = await fixture(t)
+  const reply = behavior.reply
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  for (let i = 0; i < 96; i++) {
+    behavior.reply = p => p.onclose?.({ code: 1006, reason: 'private' })
+    await assert.rejects(run(), { code: 'STREAM_CLOSED' })
+    assert.equal(adapter.diagnostics()?.protectUntil, now + 120_000)
+    await run()
+    now += 60_000
+    await run(next)
+    now += 60_000
+    await assert.rejects(run(), { code: 'STREAM_CLOSED' })
+    assert.equal(adapter.diagnostics()?.protectUntil, now + 300_000)
+    await run()
+    now += 300_000
+    behavior.reply = reply
+    await run()
+    const state = adapter.diagnostics()!
+    assert.deepEqual([state.protectedRoutes, state.bypassRoutes, state.openSockets], [0, 0, 1])
+    assert.ok(state.recent.length <= 12)
+    assert.equal(state.recent[0].kind, 'restored')
+  }
+  adapter.clearConnections('a')
+  assert.ok(peers.every(p => p.readyState === WebSocket.CLOSED))
+  assert.deepEqual([sent.length, http.length], [288, 288])
+})
+
+test('Codex simultaneous requests at protection expiry lease just one WebSocket probe', async t => {
+  const { run, adapter, behavior, http, openings } = await fixture(t)
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  const reply = behavior.reply
+  behavior.reply = p => p.onerror?.()
+  await assert.rejects(run(), { code: 'STREAM_CLOSED' })
+  now += 120_000
+  const pending = Promise.withResolvers<Peer>()
+  behavior.reply = pending.resolve
+  const probe = run()
+  const peer = await pending.promise
+  await Promise.all(Array.from({ length: 8 }, () => run()))
+  assert.deepEqual([openings.length, http.length], [2, 8])
+  reply(peer)
+  await probe
+  assert.equal(adapter.diagnostics()?.recent[0].kind, 'restored')
+})
+
+test('Codex close after an incremental send never replays; protected calls use the latest full input', async t => {
   const { run, behavior, sent, http, peers, metrics } = await fixture(t)
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
   const reply = behavior.reply
   await run()
   behavior.reply = p => p.onclose?.({ code: 1006, reason: 'private text' })
@@ -577,7 +684,10 @@ test('Codex close after an incremental send never replays; the next call uses fu
   assert.equal(full.input.length, 4)
   assert.match(String(http[0].body), /check progress/)
   await run(changed)
-  assert.equal(http.length, 1)
+  assert.equal(http.length, 2)
+  now += 120_000
+  await run(changed)
+  assert.equal(http.length, 2)
   assert.equal(sent.at(-1)?.previous_response_id, undefined)
   assert.deepEqual(sent.at(-1)?.input, full.input)
   assert.equal(metrics.snapshot().failed, 1)
@@ -797,6 +907,39 @@ test('Codex abort during handshake, logout during read and idle timeout all rele
   await assert.rejects(run(), { code: 'TIMEOUT' })
   assert.equal(http.length, 0)
   assert.ok(peers.every(p => p.readyState === WebSocket.CLOSED))
+})
+
+test('Codex native undici loopback disconnect after send: zero frames, no replay, then full SSE routing', async t => {
+  await isolatedProxyHome(t)
+  const server = createServer()
+  let upgrades = 0
+  let sends = 0
+  server.on('upgrade', (req, socket) => {
+    upgrades++
+    const accept = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+    socket.on('error', () => socket.destroy())
+    socket.once('data', () => { sends++; socket.destroy() })
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    t.after(() => socket.destroy())
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  assert.ok(address && typeof address !== 'string')
+  const sockets = new CodexSockets(true)
+  const watchdog = idleWatchdog(undefined, 5000)
+  const send = () => sockets.stream(`ws://127.0.0.1:${address.port}/responses`, 'a',
+    { 'session-id': 'fixture' }, { model: 'local', input: [] }, watchdog).next()
+  try {
+    await assert.rejects(send(), { code: 'STREAM_CLOSED', message: /frames=0.*full, no output.*120s/ })
+    assert.equal(sockets.state().protectedRoutes, 1)
+    for (let i = 0; i < 3; i++) assert.deepEqual(await send(), { done: true, value: false })
+    assert.deepEqual([upgrades, sends], [1, 1])
+  } finally {
+    watchdog.stop()
+    sockets.dispose()
+    server.close()
+  }
 })
 
 test('Codex native undici websocket upgrades on loopback with headers and reads actual text and binary frames', async t => {

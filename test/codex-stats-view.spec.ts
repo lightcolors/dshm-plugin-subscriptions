@@ -64,8 +64,8 @@ const diagnostics: CodexDiagnostics = {
   incrementalSuccess: 1, reused: 2, incrementalSavedBytes: -13,
   zstdRequests: 2, zstdRejected: 1, zstdBaselineBytes: 500, zstdSentBytes: 300,
   recent: [
-    { at, kind: 'protected' }, { at: at - 10, kind: 'protect' },
-    { at: at - 20, kind: 'closed', closeCode: 1006, frames: 0, partial: false },
+    { at, kind: 'protected' }, { at: at - 10, kind: 'protect', protectionSeconds: 120 },
+    { at: at - 20, kind: 'closed', closeCode: 1006, frames: 0, partial: false, incremental: false, reused: true },
     { at: at - 30, kind: 'failure', code: 'TIMEOUT', status: 504 },
   ],
 }
@@ -103,6 +103,8 @@ test('Codex panel separates configuration, last actual attempt, scoped recovery 
     assert.ok(text.includes(l.codexStatsDuring) && text.indexOf(l.codexStatsDuring) < text.indexOf(l.codexStatsClosed))
     assert.ok(text.includes(l.codexStatsFrames.replace('{count}', '0')))
     assert.ok(text.includes(l.codexStatsCloseCode.replace('{code}', '1006')))
+    assert.ok(text.includes(l.codexStatsProtectionDuration.replace('{seconds}', '120')))
+    assert.ok(text.includes(`${l.codexStatsFull} · ${l.codexStatsReused}`))
     assert.ok(text.includes(l.codexStatsNoOutput) && text.includes('HTTP 504 · TIMEOUT'))
     assert.doesNotMatch(text, /undefined|NaN|Infinity|\{\w+\}/)
   }

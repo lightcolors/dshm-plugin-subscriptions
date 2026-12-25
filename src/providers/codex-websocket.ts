@@ -89,20 +89,19 @@ function checkStatus(event: SocketEvent): void {
   }
 }
 
-interface FrameProgress { frames: number; closeCode?: number }
+interface FrameProgress { frames: number; closeCode?: number; transportError?: boolean }
 
 /** Install all listeners before sending. Keep already queued events on a clean close. */
 async function* frames(socket: WebSocket, payload: string, signal: AbortSignal, pulse: () => void, discard: () => void,
   progress: FrameProgress) {
   let ended = false
   let pending = 0
-  let transportError = false
   const size = (data: string | ArrayBuffer) => 64 + (typeof data === 'string' ? data.length * 2 : data.byteLength)
   const queue = new ReadableStream<string | ArrayBuffer>({
     start(controller) {
       const end = () => { if (!ended) { ended = true; controller.close() } }
       // Never log a peer's close reason or error text: either can contain input.
-      socket.onerror = () => { transportError = true; end() }
+      socket.onerror = () => { progress.transportError = true; end() }
       socket.onclose = event => {
         if (Number.isInteger(event?.code)) progress.closeCode = event.code
         end()
@@ -130,7 +129,7 @@ async function* frames(socket: WebSocket, payload: string, signal: AbortSignal, 
       const { value, done } = await reader.read()
       signal.throwIfAborted()
       if (done) {
-        const cause = transportError ? 'socket error' : 'socket close'
+        const cause = progress.transportError ? 'socket error' : 'socket close'
         const code = progress.closeCode === undefined ? '' : `, close=${progress.closeCode}`
         throw new LlmError(`Codex WebSocket closed before response.completed (${cause}${code}, frames=${progress.frames})`, 'STREAM_CLOSED')
       }
@@ -231,21 +230,26 @@ export class CodexSockets {
     return state
   }
 
-  private recordFailure(key: string, account: string | undefined, sent: boolean): void {
+  private recordFailure(key: string, account: string | undefined, failure: 'handshake' | 'closed' | 'early-loss'): number {
     const now = Date.now()
     const prior = this.recoveries.get(key)
     // An expired protection window allows a single real WS probe (the lease
     // already excludes concurrent readers). Another failure restarts protection.
-    const protect = prior !== undefined && (prior.mode === 'protect' || prior.until > now)
+    const repeated = prior !== undefined && (prior.mode === 'protect' || prior.until > now)
+    // A single bypass can be spent by the next tool turn within seconds. Keep
+    // the whole recovery window for a transport loss before the first frame.
+    const protect = repeated || failure === 'early-loss'
+    const duration = repeated ? PROTECTION_MS : RECOVERY_WINDOW_MS
     this.recoveries.delete(key)
     if (this.recoveries.size >= MAX_CONNECTIONS) this.recoveries.delete(this.recoveries.keys().next().value!)
     this.recoveries.set(key, {
       account,
-      until: now + (protect ? PROTECTION_MS : RECOVERY_WINDOW_MS),
-      mode: protect ? 'protect' : sent ? 'bypass-once' : 'watch',
+      until: now + duration,
+      mode: protect ? 'protect' : failure === 'handshake' ? 'watch' : 'bypass-once',
     })
-    if (!sent) this.metrics?.event('handshake')
-    if (protect) this.metrics?.event('protect')
+    if (failure === 'handshake') this.metrics?.event('handshake')
+    if (protect) this.metrics?.event('protect', { protectionSeconds: duration / 1000 })
+    return protect ? duration / 1000 : 0
   }
 
   /** False permits the adapter to send the full request over SSE. Never fall
@@ -303,7 +307,7 @@ export class CodexSockets {
         }, dispatcher)
       } catch {
         watchdog.signal.throwIfAborted()
-        this.recordFailure(key, account, false)
+        this.recordFailure(key, account, 'handshake')
         return false
       }
       socket.binaryType = 'arraybuffer'
@@ -332,7 +336,7 @@ export class CodexSockets {
       const ready = await opened(socket, signal)
       signal.throwIfAborted()
       if (!ready || socket.readyState !== WebSocket.OPEN) {
-        this.recordFailure(key, account, false)
+        this.recordFailure(key, account, 'handshake')
         return false
       }
       const request = continuationBody(body, lease.previous)
@@ -383,10 +387,14 @@ export class CodexSockets {
     } catch (error) {
       // A user stop, idle timeout or logout must not poison the next turn.
       if (error instanceof LlmError && error.code === 'STREAM_CLOSED' && !watchdog.signal.aborted && !this.disposed) {
-        this.metrics?.event('closed', { ...progress, partial: output })
-        this.recordFailure(key, account, true)
+        const { frames, closeCode, transportError } = progress
+        const earlyLoss = frames === 0 && (closeCode === 1006 || (closeCode === undefined && transportError))
+        this.metrics?.event('closed', { ...progress, partial: output, incremental, reused })
+        const seconds = this.recordFailure(key, account, earlyLoss ? 'early-loss' : 'closed')
+        const next = seconds ? `SSE protection for this route: ${seconds}s.`
+          : `Next call on this route within ${RECOVERY_WINDOW_MS / 1000}s uses SSE once.`
         throw new LlmError(`${error.message}; ${incremental ? 'incremental' : 'full'}, ${output ? 'partial output' : 'no output'}. `
-          + 'Not replayed; check prior actions before retrying.', 'STREAM_CLOSED')
+          + `Not replayed; check prior actions before retrying. ${next}`, 'STREAM_CLOSED')
       }
       throw error
     } finally {

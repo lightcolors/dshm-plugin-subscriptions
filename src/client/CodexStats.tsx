@@ -79,7 +79,10 @@ function eventText(event: CodexEvent, t: Props['t']) {
   if (event.code) parts.push(event.code)
   if (event.closeCode !== undefined) parts.push(t('codexStatsCloseCode', { code: event.closeCode }))
   if (event.frames !== undefined) parts.push(t('codexStatsFrames', { count: event.frames }))
+  if (event.incremental !== undefined) parts.push(t(event.incremental ? 'codexStatsDelta' : 'codexStatsFull'))
+  if (event.reused !== undefined) parts.push(t(event.reused ? 'codexStatsReused' : 'codexStatsFresh'))
   if (event.partial !== undefined) parts.push(t(event.partial ? 'codexStatsPartial' : 'codexStatsNoOutput'))
+  if (event.protectionSeconds !== undefined) parts.push(t('codexStatsProtectionDuration', { seconds: event.protectionSeconds }))
   return parts.join(' · ')
 }
 
