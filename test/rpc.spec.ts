@@ -175,6 +175,24 @@ test('speed endpoints: per-session tier round trip and payload validation', asyn
   }
 })
 
+test('read-only diagnostics endpoints expose configured transport and positional health without provider requests', async t => {
+  const handler = await mount()
+  const signal = new AbortController().signal
+  const fetches = t.mock.method(globalThis, 'fetch', async () => { throw new Error('no provider traffic allowed') })
+  const status = t.mock.method(plugin.SubscriptionsAuthController.prototype, 'status')
+  const stats = await handler('codexMetrics', {}, signal)
+  assert.ok(stats.ok)
+  assert.equal((stats.value as { diagnostics: { configured: string } }).diagnostics.configured, 'sse')
+  const read = (accounts: unknown) => handler('accountDiagnostics', { provider: 'codex', accounts }, signal)
+  assert.deepEqual(await read(['private-a', 'private-b']), { ok: true, value: [null, null] })
+  for (const bad of [null, [''], [false], Array(257).fill('a')]) {
+    const result = await read(bad)
+    assert.ok(!result.ok && result.error.code === 'bad-request')
+  }
+  assert.equal(status.mock.callCount(), 0)
+  assert.equal(fetches.mock.callCount(), 0)
+})
+
 test('cooldown RPC: a failed save preserves both live pools and a later save can still succeed', async t => {
   const { PoolHealthRegistry } = await import('../src/providers/pool-health.js')
   const handler = await mount(undefined, 'grok')

@@ -14,7 +14,8 @@ import { AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import { PROVIDER_IDS, type ProviderId } from './store.js'
 import type { CodexMetricsSnapshot } from '../providers/codex-metrics.js'
-import type { ProviderUsage } from '../providers/common.js'
+import type { ProviderUsage, RefreshState } from '../providers/common.js'
+import type { CooldownSummary } from '../providers/pool-health.js'
 import type { ResetConsumeOutcome } from '../providers/reset-redemption.js'
 import type { GoogleAiUltraCredentials } from '../providers/google-ai-ultra-oauth.js'
 import { isProxyMode, type ProxyConfigView, type ProxyDraft, type ProxyInput, type ProxyMode, type ProxyTestResult } from '../http.js'
@@ -60,6 +61,7 @@ export const SUBSCRIPTIONS_AUTH_ENDPOINTS = [
   'modelDefaults', 'setModelDefault',
   'usageDashboard', 'accountUsage', 'clearUsageHistory',
   'codexMetrics',
+  'accountDiagnostics',
 ] as const
 
 /**
@@ -112,8 +114,17 @@ export interface SpeedController {
   setSpeed(sessionId: string, tier: SpeedTier, model?: string): Promise<void>
 }
 
+/** Optional point-in-time diagnostics. Never serialize registry keys, sessions or raw errors. */
+export interface AccountDiagnostics {
+  observedAt: number
+  cooldowns?: CooldownSummary[]
+  refresh?: RefreshState
+  allowanceUntil?: number
+}
+
 /** One logged-in account, as rendered by the Settings page. */
 export interface AccountStatus {
+  diagnostics?: AccountDiagnostics
   /** Stable account key (store identity). */
   key: string
   /** Display identity (email / login), when known. */
@@ -216,6 +227,7 @@ export interface ModelDefaultsController {
 
 /** Provider-agnostic auth operations the RPC handler delegates to. */
 export interface AuthController {
+  accountDiagnostics?(provider: ProviderId, accounts: string[]): (AccountDiagnostics | null)[]
   prepareReset?(account: string, signal: AbortSignal): Promise<unknown>
   consumeReset?(account: string, ticket: string, signal: AbortSignal): Promise<ResetConsumeOutcome>
   /** Current status of one provider. */
@@ -690,6 +702,15 @@ async function dispatch(
     case 'codexMetrics':
       if (!codexMetrics) throw new UsageUnavailable('Codex metrics are unavailable')
       return ok(codexMetrics())
+    case 'accountDiagnostics': {
+      if (!controller.accountDiagnostics) throw new UsageUnavailable('Account diagnostics are unavailable')
+      const provider = readProvider(payload)
+      const accounts = (payload as { accounts?: unknown }).accounts
+      if (!Array.isArray(accounts) || accounts.length > 256 || accounts.some(key => typeof key !== 'string' || !key || key.length > 1024)) {
+        throw new BadRequest('Invalid account selection')
+      }
+      return ok(controller.accountDiagnostics(provider, accounts))
+    }
     case 'usageDashboard': {
       const input = readUsageDashboard(payload)
       if (usageHistory === undefined) throw new UsageUnavailable('usage history is unavailable')
