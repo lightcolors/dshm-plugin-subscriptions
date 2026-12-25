@@ -1292,6 +1292,7 @@ export class CodexAdapter extends LlmAdapter {
       }
       for await (const chunk of streamResponses(response.body, watchdog.pulse)) {
         signal.throwIfAborted()
+        attempt?.observe(chunk)
         if (chunk.type === 'usage') {
           attempt?.usage(chunk.usage)
           yield extra ? { type: 'usage', usage: summaryUsage(extra, chunk.usage) } : chunk

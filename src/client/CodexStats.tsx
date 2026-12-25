@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { CodexDiagnostics, CodexEvent, CodexEventKind, CodexMetricsSnapshot, PlainReason, SseReason } from '../providers/codex-metrics.js'
+import type { TimingGroup, TimingSnapshot, TimingSummary } from '../providers/codex-timing.js'
 import type { SubscriptionsKey } from './locales.js'
 import { ProviderRefreshButton } from './ProviderRefreshButton.js'
 import type { SubscriptionsSectionInjected } from './SubscriptionsSection.js'
@@ -104,6 +105,39 @@ function eventText(event: CodexEvent, t: Props['t']) {
   return parts.join(' · ')
 }
 
+const timingGroups: Record<TimingGroup, SubscriptionsKey> = {
+  fresh: 'codexTimingFresh', reused: 'codexTimingReused', sse: 'codexStatsSse', compact: 'codexStatsPreflight',
+}
+
+function milliseconds(n: number) { return `${n.toLocaleString()} ms` }
+
+function timingRow(rows: Rows, label: SubscriptionsKey, summary?: TimingSummary) {
+  if (!summary?.count) return
+  const tail = summary.p95 === undefined ? '' : ` · P95 ${milliseconds(summary.p95)}`
+  rows.push([label, `P50 ${milliseconds(summary.p50)}${tail} · n=${summary.count}`])
+}
+
+function TimingBreakdown({ timing, t }: { timing: TimingSnapshot; t: Props['t'] }) {
+  const handshakes: Rows = []
+  timingRow(handshakes, 'codexStatsSuccess', timing.handshake)
+  timingRow(handshakes, 'codexStatsFailure', timing.failedHandshake)
+  const groups = (Object.keys(timingGroups) as TimingGroup[]).map(group => {
+    const rows: Rows = []
+    const data = timing.groups[group]
+    timingRow(rows, 'codexTimingOutput', data?.firstOutputMs)
+    timingRow(rows, 'codexTimingText', data?.firstTextMs)
+    timingRow(rows, 'codexTimingDuration', data?.durationMs)
+    return { group, rows }
+  }).filter(({ rows }) => rows.length)
+  return <details style={{ marginTop: 12 }}>
+    <summary style={{ cursor: 'pointer', fontWeight: 600 }}>{t('codexTimingTitle')}</summary>
+    <div style={secondary}>{t('codexTimingWindow')}</div>
+    {handshakes.length > 0 && <StatsGroup title="codexTimingHandshake" rows={handshakes} t={t} />}
+    {!groups.length && <div style={secondary}>{t('codexTimingEmpty')}</div>}
+    {groups.map(({ group, rows }) => <StatsGroup key={group} title={timingGroups[group]} rows={rows} t={t} />)}
+  </details>
+}
+
 function TransportSnapshot({ data, t }: { data: CodexDiagnostics; t: Props['t'] }) {
   const { last, recent = [] } = data
   const rows: Rows = [
@@ -123,11 +157,16 @@ function TransportSnapshot({ data, t }: { data: CodexDiagnostics; t: Props['t'] 
       if (last.sseReason) rows.push(['codexStatsWhySse', t(Object.hasOwn(sseLabels, last.sseReason) ? sseLabels[last.sseReason] : 'codexStatsOther')])
       if (!last.zstd && last.plainReason) rows.push(['codexStatsWhyPlain', t(Object.hasOwn(plainLabels, last.plainReason) ? plainLabels[last.plainReason] : 'codexStatsOther')])
     }
+    if (last.handshakeMs !== undefined) rows.push(['codexTimingHandshake', milliseconds(last.handshakeMs)])
+    if (last.firstOutputMs !== undefined) rows.push(['codexTimingOutput', milliseconds(last.firstOutputMs)])
+    if (last.firstTextMs !== undefined) rows.push(['codexTimingText', milliseconds(last.firstTextMs)])
+    if (last.durationMs !== undefined) rows.push(['codexTimingDuration', milliseconds(last.durationMs)])
   } else rows.push(['codexStatsLast', t('codexStatsNone')])
   rows.push(['codexStatsSockets', data.openSockets], ['codexStatsBypass', data.bypassRoutes], ['codexStatsProtected', data.protectedRoutes])
   if (data.protectUntil !== undefined) rows.push(['codexStatsProtectUntil', formatInstant(data.protectUntil)])
   return <>
     <StatsGroup t={t} title="codexStatsSnapshot" rows={rows} />
+    {data.timing && last && <div style={secondary}>{t('codexTimingHint')}</div>}
     <div style={secondary}>{t('codexStatsRoutes')}</div>
     <section>
       <h4 style={heading}>{t('codexStatsEvents')}</h4>
@@ -173,6 +212,7 @@ export function CodexStatsValues({ snapshot: s, t }: { snapshot: CodexMetricsSna
   // Cached and reasoning tokens are already included in input and output, respectively.
   return <div style={{ fontSize: 12, lineHeight: '18px', overflowWrap: 'anywhere' }}>
     {d && <TransportSnapshot data={d} t={t} />}
+    {d?.timing && <TimingBreakdown timing={d.timing} t={t} />}
     <StatsGroup title="codexStatsAttempts" rows={attempts} t={t} />
     {sseRows.length > 0 && <>
       <StatsGroup title="codexStatsSseReasons" rows={sseRows} t={t} />

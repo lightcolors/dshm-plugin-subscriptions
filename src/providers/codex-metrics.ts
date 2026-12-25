@@ -1,4 +1,5 @@
-import type { TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { StreamChunk, TokenUsage } from '@deepseek-ai/dsh-llm'
+import { CodexTiming, type AttemptTiming, type TimingSnapshot } from './codex-timing.js'
 import type { CodexTransport } from './codex-websocket.js'
 
 export interface CodexSocketState {
@@ -13,6 +14,7 @@ export type SocketFallback = 'protected' | 'bypass' | 'busy' | 'handshake' | 'st
 export type SseReason = SocketFallback | 'configured' | 'noSession' | 'auxiliary' | 'summary' | 'unknown'
 export type PlainReason = 'disabled' | 'small' | 'unavailable' | 'noGain' | 'compressionError' | 'rejected' | 'refresh' | 'unknown'
 interface AttemptDetails {
+  handshakeMs?: number
   reused?: boolean
   miss?: 'cold' | 'changed' | 'disabled'
   zstd?: boolean
@@ -39,7 +41,8 @@ export interface CodexDiagnostics extends CodexSocketState {
   configured: CodexTransport
   zstdEnabled: boolean
   compactEnabled: boolean
-  last?: AttemptDetails & { at: number; kind: AttemptKind; incremental: boolean; outcome: 'pending' | 'success' | 'failed' }
+  last?: AttemptDetails & AttemptTiming & { at: number; kind: AttemptKind; incremental: boolean; outcome: 'pending' | 'success' | 'failed' }
+  timing?: TimingSnapshot
   reused: number
   incrementalSuccess: number
   pending?: number
@@ -75,6 +78,7 @@ export interface CodexMetricsSnapshot {
 }
 
 export interface CodexAttempt {
+  observe(chunk: StreamChunk): void
   usage(value: TokenUsage): void
   end(success: boolean): void
 }
@@ -99,6 +103,14 @@ export function validCodexUsage(usage: TokenUsage): boolean {
 
 /** Counts application payloads handed to the transport, not TLS or HTTP framing. */
 export class CodexMetrics {
+  private readonly timing: CodexTiming
+
+  constructor(now?: () => number) {
+    this.timing = new CodexTiming(now)
+  }
+
+  startHandshake() { return this.timing.startHandshake() }
+
   private readonly events: CodexEvent[] = []
   private last: CodexDiagnostics['last']
   private readonly sseReasons: Record<SseReason, number> = {
@@ -126,6 +138,7 @@ export class CodexMetrics {
   diagnostics(configured: CodexTransport, zstdEnabled: boolean, compactEnabled: boolean, sockets: CodexSocketState): CodexDiagnostics {
     return {
       configured, zstdEnabled, compactEnabled, ...sockets, ...this.wire,
+      timing: this.timing.snapshot(),
       sseReasons: { ...this.sseReasons }, plainReasons: { ...this.plainReasons },
       ...this.last ? { last: { ...this.last } } : {},
       recent: this.events.map(event => ({ ...event })),
@@ -159,6 +172,8 @@ export class CodexMetrics {
   }
 
   begin(kind: AttemptKind, sent: number, baseline = sent, incremental = false, details?: AttemptDetails): CodexAttempt {
+    const timing = this.timing
+    const elapsed = timing.start()
     const totals = this.totals
     // A late finish on an older parallel call must not replace the latest start.
     const last: NonNullable<CodexDiagnostics['last']> = { at: Date.now(), kind, incremental, outcome: 'pending' }
@@ -166,6 +181,7 @@ export class CodexMetrics {
     const wire = this.wire
     if (kind === 'websocket') {
       last.reused = details?.reused === true
+      if (!last.reused && details?.handshakeMs !== undefined && count(details.handshakeMs)) last.handshakeMs = details.handshakeMs
       if (last.reused) wire.reused++
       if (incremental) wire.incrementalSavedBytes += baseline - sent
       else if (details?.miss) last.miss = details.miss
@@ -188,6 +204,16 @@ export class CodexMetrics {
     let ended = false
     let reported = false
     return {
+      observe(chunk) {
+        if (ended || last.firstTextMs !== undefined || kind === 'compact') return
+        if (chunk.type === 'text-delta' && chunk.text) {
+          last.firstTextMs = elapsed()
+          last.firstOutputMs ??= last.firstTextMs
+        } else if (last.firstOutputMs === undefined && (
+          (chunk.type === 'reasoning-delta' && chunk.text) ||
+          (chunk.type === 'tool-call-delta' && (chunk.name || chunk.argumentsDelta))
+        )) last.firstOutputMs = elapsed()
+      },
       usage(value) {
         if (ended || reported || !validCodexUsage(value)) return
         reported = true
@@ -200,6 +226,8 @@ export class CodexMetrics {
       end(success) {
         if (ended) return
         ended = true
+        last.durationMs = elapsed()
+        if (success) timing.success(kind === 'websocket' ? last.reused ? 'reused' : 'fresh' : kind, last)
         wire.pending--
         if (incremental) wire.incrementalPending--
         last.outcome = success ? 'success' : 'failed'

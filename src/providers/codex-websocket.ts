@@ -291,6 +291,7 @@ export class CodexSockets {
       }
     }
     const reused = entry !== undefined
+    let handshake: ReturnType<CodexMetrics['startHandshake']> | undefined
     if (!entry) {
       if (this.connections.size >= MAX_CONNECTIONS) {
         const free = [...this.connections].find(([, connection]) => connection.idle)
@@ -301,12 +302,14 @@ export class CodexSockets {
         this.drop(...free)
       }
       let socket: WebSocket
+      handshake = this.metrics?.startHandshake()
       try {
         socket = this.open(url.replace(/^https:/, 'wss:'), {
           ...headers, 'OpenAI-Beta': 'responses_websockets=2026-02-06', 'x-client-request-id': headers['session-id'],
         }, dispatcher)
       } catch {
         watchdog.signal.throwIfAborted()
+        handshake?.(false)
         this.recordFailure(key, account, 'handshake')
         return 'handshake'
       }
@@ -336,9 +339,11 @@ export class CodexSockets {
       const ready = await opened(socket, signal)
       signal.throwIfAborted()
       if (!ready || socket.readyState !== WebSocket.OPEN) {
+        handshake?.(false)
         this.recordFailure(key, account, 'handshake')
         return 'handshake'
       }
+      const handshakeMs = handshake?.(true)
       const request = continuationBody(body, lease.previous)
       incremental = request !== body
       const miss = !this.cached ? 'disabled' : lease.previous ? 'changed' : 'cold'
@@ -349,7 +354,8 @@ export class CodexSockets {
       const payload = JSON.stringify({ type: 'response.create', ...request })
       const size = Buffer.byteLength(payload)
       attempt = this.metrics?.begin('websocket', size, incremental
-        ? Buffer.byteLength(JSON.stringify({ type: 'response.create', ...body })) : size, incremental, incremental ? { reused } : { reused, miss })
+        ? Buffer.byteLength(JSON.stringify({ type: 'response.create', ...body })) : size, incremental,
+        { reused, ...incremental ? {} : { miss }, ...handshakeMs === undefined ? {} : { handshakeMs } })
       for await (const event of frames(socket, payload, signal, watchdog.pulse, discard, progress)) {
         signal.throwIfAborted()
         const id = event.response?.id ?? event.response_id
@@ -371,8 +377,10 @@ export class CodexSockets {
         const chunks = translator.push(event)
         for (const chunk of chunks) {
           signal.throwIfAborted()
+          attempt?.observe(chunk)
           if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta') output = true
           if (chunk.type === 'usage') attempt?.usage(chunk.usage)
+          if (chunk.type === 'finish') attempt?.end(chunk.reason.kind !== 'error' && chunk.reason.kind !== 'aborted')
           if (chunk.type === 'finish' && chunk.reason.kind !== 'error') {
             if (hint?.mode === 'protect') this.metrics?.event('restored')
             this.recoveries.delete(key)
