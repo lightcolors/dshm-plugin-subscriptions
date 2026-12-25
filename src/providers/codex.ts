@@ -62,7 +62,7 @@ import { CodexSockets } from './codex-websocket.js'
 import type { CodexTransport, OpenCodexSocket } from './codex-websocket.js'
 import type { CodexBody } from './codex-continuation.js'
 import { compactRequest, readCompact, summaryUsage } from './codex-compact.js'
-import type { CodexAttempt, CodexMetrics } from './codex-metrics.js'
+import type { CodexAttempt, CodexMetrics, PlainReason, SseReason } from './codex-metrics.js'
 import {
   DEFAULT_RATE_LIMIT_WAIT,
   DEFAULT_RETRY,
@@ -799,18 +799,18 @@ export function projectCodexMessages(messages: readonly Message[]): Message[] {
 }
 
 /** Compression is optional on older or vendor-built Node runtimes. */
-async function compressCodexRequest(json: string): Promise<Uint8Array<ArrayBuffer> | undefined> {
-  if (typeof zlib.zstdCompress !== 'function') return
-  const bytes = Buffer.byteLength(json)
-  if (bytes < 16 * 1024) return
+async function compressCodexRequest(json: string, bytes: number): Promise<Uint8Array<ArrayBuffer> | PlainReason> {
+  if (typeof zlib.zstdCompress !== 'function') return 'unavailable'
+  if (bytes < 16 * 1024) return 'small'
   try {
     const compressed = await new Promise<Buffer>((resolve, reject) => {
       zlib.zstdCompress(json, { params: { [zlib.constants.ZSTD_c_compressionLevel]: 3 } },
         (err, result) => err ? reject(err) : resolve(result))
     })
-    if (compressed.byteLength < bytes) return new Uint8Array(compressed)
+    return compressed.byteLength < bytes ? new Uint8Array(compressed) : 'noGain'
   } catch {
     // No network I/O has occurred. Send the original JSON instead.
+    return 'compressionError'
   }
 }
 
@@ -1174,10 +1174,17 @@ export class CodexAdapter extends LlmAdapter {
         ...attributionHeaders(),
       })
       signal.throwIfAborted()
-      if (websocket && options.sessionId && options.purpose === undefined) {
+      // Keep the decision local to this turn. A concurrent request can advance the event log.
+      let sseReason: SseReason
+      if (options.purpose === 'compaction') sseReason = 'summary'
+      else if (options.purpose !== undefined) sseReason = 'auxiliary'
+      else if (!websocket) sseReason = 'configured'
+      else if (!options.sessionId) sseReason = 'noSession'
+      else {
         onSocket = true
         const served = yield* this.sockets.stream(CODEX_API_URL, account, headersFor(session), body, watchdog)
-        if (served) return
+        if (served === true) return
+        sseReason = served
         onSocket = false
         signal.throwIfAborted()
       }
@@ -1190,9 +1197,11 @@ export class CodexAdapter extends LlmAdapter {
       const post = async (kind: 'sse' | 'compact', json: string) => {
         signal.throwIfAborted()
         const baseline = Buffer.byteLength(json)
-        const send = (compressed?: Uint8Array<ArrayBuffer>) => {
+        const send = (encoding: Uint8Array<ArrayBuffer> | PlainReason) => {
           signal.throwIfAborted()
-          attempt = this.options.metrics?.begin(kind, compressed?.byteLength ?? baseline, baseline, false, { zstd: !!compressed })
+          const compressed = typeof encoding === 'string' ? undefined : encoding
+          attempt = this.options.metrics?.begin(kind, compressed?.byteLength ?? baseline, baseline, false,
+            kind === 'compact' ? undefined : typeof encoding === 'string' ? { sseReason, plainReason: encoding } : { sseReason, zstd: true })
           return proxiedFetch(CODEX_API_URL, {
             method: 'POST', body: compressed ?? json, signal,
             headers: {
@@ -1207,13 +1216,13 @@ export class CodexAdapter extends LlmAdapter {
             return compactFailure(error, 'send', signal)
           })
         }
-        const compressed = kind === 'sse' && !refreshed && this.options.requestZstd === true
-          ? await compressCodexRequest(json) : undefined
-        let response = await send(compressed)
-        if (compressed && response.status === 415) {
+        const encoding = kind !== 'sse' || this.options.requestZstd !== true ? 'disabled'
+          : refreshed ? 'refresh' : await compressCodexRequest(json, baseline)
+        let response = await send(encoding)
+        if (typeof encoding !== 'string' && response.status === 415) {
           this.options.metrics?.event('zstdRejected', { status: 415 })
           await discard(response)
-          response = await send()
+          response = await send('rejected')
         }
         if (response.status === 401 && !refreshed) {
           await discard(response)
@@ -1226,7 +1235,7 @@ export class CodexAdapter extends LlmAdapter {
           }
           session = next
           refreshed = true
-          response = await send()
+          response = await send('refresh')
         }
         signal.throwIfAborted()
         watchdog.pulse()

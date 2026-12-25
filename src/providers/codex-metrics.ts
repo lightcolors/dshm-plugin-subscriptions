@@ -9,10 +9,15 @@ export interface CodexSocketState {
 }
 
 type AttemptKind = 'sse' | 'websocket' | 'compact'
+export type SocketFallback = 'protected' | 'bypass' | 'busy' | 'handshake' | 'stale'
+export type SseReason = SocketFallback | 'configured' | 'noSession' | 'auxiliary' | 'summary' | 'unknown'
+export type PlainReason = 'disabled' | 'small' | 'unavailable' | 'noGain' | 'compressionError' | 'rejected' | 'refresh' | 'unknown'
 interface AttemptDetails {
   reused?: boolean
   miss?: 'cold' | 'changed' | 'disabled'
   zstd?: boolean
+  sseReason?: SseReason
+  plainReason?: PlainReason
 }
 
 export type CodexEventKind = 'handshake' | 'busy' | 'stale' | 'bypass' | 'protected' | 'protect' | 'restored' | 'closed'
@@ -37,6 +42,10 @@ export interface CodexDiagnostics extends CodexSocketState {
   last?: AttemptDetails & { at: number; kind: AttemptKind; incremental: boolean; outcome: 'pending' | 'success' | 'failed' }
   reused: number
   incrementalSuccess: number
+  pending?: number
+  incrementalPending?: number
+  sseReasons?: Record<SseReason, number>
+  plainReasons?: Record<PlainReason, number>
   incrementalSavedBytes: number
   zstdRequests: number
   zstdRejected: number
@@ -75,6 +84,13 @@ const safeCodes = new Set(['AUTH', 'INVALID_CREDENTIAL', 'MISSING_CREDENTIAL', '
   'TIMEOUT', 'TRANSPORT', 'STREAM_CLOSED', 'MALFORMED_RESPONSE', 'EMPTY_RESPONSE', 'CONTEXT_WINDOW_EXCEEDED'])
 const MAX_EVENTS = 12
 
+// Only count fixed labels. In particular, never store a caller's purpose or an error string.
+function recordReason<T extends string>(counts: Record<T | 'unknown', number>, value?: T | 'unknown'): T | 'unknown' {
+  const key = typeof value === 'string' && Object.hasOwn(counts, value) ? value : 'unknown'
+  counts[key]++
+  return key
+}
+
 export function validCodexUsage(usage: TokenUsage): boolean {
   const { inputTokens, cacheReadTokens = 0, outputTokens, reasoningTokens = 0 } = usage
   return [inputTokens, cacheReadTokens, inputTokens + cacheReadTokens, outputTokens, reasoningTokens].every(count)
@@ -85,7 +101,14 @@ export function validCodexUsage(usage: TokenUsage): boolean {
 export class CodexMetrics {
   private readonly events: CodexEvent[] = []
   private last: CodexDiagnostics['last']
+  private readonly sseReasons: Record<SseReason, number> = {
+    configured: 0, noSession: 0, auxiliary: 0, summary: 0, protected: 0, bypass: 0, busy: 0, handshake: 0, stale: 0, unknown: 0,
+  }
+  private readonly plainReasons: Record<PlainReason, number> = {
+    disabled: 0, small: 0, unavailable: 0, noGain: 0, compressionError: 0, rejected: 0, refresh: 0, unknown: 0,
+  }
   private readonly wire = {
+    pending: 0, incrementalPending: 0,
     reused: 0, incrementalSuccess: 0, incrementalSavedBytes: 0,
     zstdRequests: 0, zstdRejected: 0, zstdBaselineBytes: 0, zstdSentBytes: 0,
   }
@@ -103,6 +126,7 @@ export class CodexMetrics {
   diagnostics(configured: CodexTransport, zstdEnabled: boolean, compactEnabled: boolean, sockets: CodexSocketState): CodexDiagnostics {
     return {
       configured, zstdEnabled, compactEnabled, ...sockets, ...this.wire,
+      sseReasons: { ...this.sseReasons }, plainReasons: { ...this.plainReasons },
       ...this.last ? { last: { ...this.last } } : {},
       recent: this.events.map(event => ({ ...event })),
     }
@@ -145,12 +169,17 @@ export class CodexMetrics {
       if (last.reused) wire.reused++
       if (incremental) wire.incrementalSavedBytes += baseline - sent
       else if (details?.miss) last.miss = details.miss
-    } else if (kind === 'sse' && details?.zstd) {
-      last.zstd = true
-      wire.zstdRequests++
-      wire.zstdBaselineBytes += baseline
-      wire.zstdSentBytes += sent
+    } else if (kind === 'sse') {
+      last.sseReason = recordReason(this.sseReasons, details?.sseReason)
+      if (details?.zstd) {
+        last.zstd = true
+        wire.zstdRequests++
+        wire.zstdBaselineBytes += baseline
+        wire.zstdSentBytes += sent
+      } else last.plainReason = recordReason(this.plainReasons, details?.plainReason)
     }
+    wire.pending++
+    if (incremental) wire.incrementalPending++
     totals.requests++
     totals[kind]++
     if (incremental) totals.incremental++
@@ -171,6 +200,8 @@ export class CodexMetrics {
       end(success) {
         if (ended) return
         ended = true
+        wire.pending--
+        if (incremental) wire.incrementalPending--
         last.outcome = success ? 'success' : 'failed'
         if (success && kind === 'compact') totals.compactAccepted++
         if (success && incremental) wire.incrementalSuccess++

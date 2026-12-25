@@ -8,7 +8,7 @@ import { ResponsesStreamTranslator } from '../translate/responses.js'
 import type { ResponsesStreamEvent } from '../translate/responses.js'
 import { completedPrefix, continuationBody } from './codex-continuation.js'
 import type { CodexBody, Continuation } from './codex-continuation.js'
-import type { CodexAttempt, CodexMetrics, CodexSocketState } from './codex-metrics.js'
+import type { CodexAttempt, CodexMetrics, CodexSocketState, SocketFallback } from './codex-metrics.js'
 import { withAbortSignal, type IdleWatchdog } from './common.js'
 
 const MAX_CONNECTIONS = 8
@@ -252,10 +252,10 @@ export class CodexSockets {
     return protect ? duration / 1000 : 0
   }
 
-  /** False permits the adapter to send the full request over SSE. Never fall
+  /** Only a specific fallback reason permits sending the full request over SSE. Never fall
    * back after send unless the server explicitly rejected a stale prefix. */
   async *stream(url: string, account: string | undefined, headers: Record<string, string>,
-    body: CodexBody, watchdog: IdleWatchdog): AsyncGenerator<StreamChunk, boolean> {
+    body: CodexBody, watchdog: IdleWatchdog): AsyncGenerator<StreamChunk, true | SocketFallback> {
     const dispatcher = await withAbortSignal(() => subscriptionDispatcher(url), watchdog.signal) ?? getGlobalDispatcher()
     watchdog.signal.throwIfAborted()
     if (this.disposed) throw new LlmError('Codex adapter disposed', 'ABORTED')
@@ -270,12 +270,12 @@ export class CodexSockets {
     if (hint && now < hint.until) {
       if (hint.mode === 'protect') {
         this.metrics?.event('protected')
-        return false
+        return 'protected'
       }
       if (hint.mode === 'bypass-once') {
         hint.mode = 'watch'
         this.metrics?.event('bypass')
-        return false
+        return 'bypass'
       }
     }
     const identity = createHash('sha256').update(JSON.stringify(headers)).digest('hex')
@@ -283,7 +283,7 @@ export class CodexSockets {
     if (entry) {
       if (!entry.idle) {
         this.metrics?.event('busy')
-        return false // concurrent generation: independent full SSE request
+        return 'busy' // concurrent generation: independent full SSE request
       }
       if (entry.identity !== identity || entry.dispatcher !== dispatcher || entry.socket.readyState !== WebSocket.OPEN) {
         this.drop(key, entry)
@@ -296,7 +296,7 @@ export class CodexSockets {
         const free = [...this.connections].find(([, connection]) => connection.idle)
         if (!free) {
           this.metrics?.event('busy')
-          return false
+          return 'busy'
         }
         this.drop(...free)
       }
@@ -308,7 +308,7 @@ export class CodexSockets {
       } catch {
         watchdog.signal.throwIfAborted()
         this.recordFailure(key, account, 'handshake')
-        return false
+        return 'handshake'
       }
       socket.binaryType = 'arraybuffer'
       entry = { socket, account, dispatcher, identity, invalidated: new AbortController(), idle: undefined, previous: undefined }
@@ -337,7 +337,7 @@ export class CodexSockets {
       signal.throwIfAborted()
       if (!ready || socket.readyState !== WebSocket.OPEN) {
         this.recordFailure(key, account, 'handshake')
-        return false
+        return 'handshake'
       }
       const request = continuationBody(body, lease.previous)
       incremental = request !== body
@@ -363,7 +363,7 @@ export class CodexSockets {
           if (first && incremental
             && (event.error?.code ?? event.response?.error?.code ?? event.code) === 'previous_response_not_found') {
             this.metrics?.event('stale')
-            return false
+            return 'stale'
           }
           checkStatus(event)
         }

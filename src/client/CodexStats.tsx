@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { CodexDiagnostics, CodexEvent, CodexEventKind, CodexMetricsSnapshot } from '../providers/codex-metrics.js'
+import type { CodexDiagnostics, CodexEvent, CodexEventKind, CodexMetricsSnapshot, PlainReason, SseReason } from '../providers/codex-metrics.js'
 import type { SubscriptionsKey } from './locales.js'
 import { ProviderRefreshButton } from './ProviderRefreshButton.js'
 import type { SubscriptionsSectionInjected } from './SubscriptionsSection.js'
@@ -42,7 +42,7 @@ export function CodexStats({ rpc, t }: Props) {
       {snapshot && t('codexStatsReadAt', { time: snapshot.time })}
     </div>
     {(status === 'unavailable' || status === 'failed') && <div role="alert" style={{ color: 'var(--dsw-alias-state-error-primary)' }}>
-      {t(status === 'unavailable' ? 'codexStatsUnavailable' : snapshot ? 'codexStatsStale' : 'codexStatsFailed')}
+      {t(snapshot ? 'codexStatsStale' : status === 'unavailable' ? 'codexStatsUnavailable' : 'codexStatsFailed')}
     </div>}
     {snapshot && <CodexStatsValues snapshot={snapshot.value} t={t} />}
   </details>
@@ -70,6 +70,24 @@ const eventNames: Record<CodexEventKind, SubscriptionsKey> = {
   protected: 'codexStatsDuring', protect: 'codexStatsProtect', restored: 'codexStatsRestored', closed: 'codexStatsClosed',
   zstdRejected: 'codexStatsZstdRejected', compactFallback: 'codexStatsCompactFallback', refresh: 'codexStatsRefreshing',
   failure: 'codexStatsRequestFailed',
+}
+
+const sseLabels: Record<SseReason, SubscriptionsKey> = {
+  configured: 'codexStatsDirect', auxiliary: 'codexStatsAuxiliary', summary: 'codexStatsSummary', noSession: 'codexStatsNoSession',
+  protected: eventNames.protected, bypass: eventNames.bypass, busy: eventNames.busy, handshake: eventNames.handshake,
+  stale: eventNames.stale, unknown: 'codexStatsOther',
+}
+const plainLabels: Record<PlainReason, SubscriptionsKey> = {
+  disabled: 'codexStatsZstdOff', small: 'codexStatsSmall', unavailable: 'codexStatsNoEncoder', noGain: 'codexStatsNoGain',
+  compressionError: 'codexStatsEncodeError', rejected: 'codexStatsPlainRetry', refresh: 'codexStatsAfterRefresh', unknown: 'codexStatsOther',
+}
+
+function reasonRows<T extends string>(labels: Record<T, SubscriptionsKey>, counts?: Record<T, number>): Rows {
+  const rows: Rows = []
+  if (counts) for (const key of Object.keys(labels) as T[]) {
+    if (counts[key] > 0) rows.push([labels[key], counts[key]])
+  }
+  return rows
 }
 
 function eventText(event: CodexEvent, t: Props['t']) {
@@ -101,6 +119,10 @@ function TransportSnapshot({ data, t }: { data: CodexDiagnostics; t: Props['t'] 
     rows.push(['codexStatsLast', actual], ['codexStatsStarted', formatInstant(last.at)],
       ['codexStatsOutcome', t(last.outcome === 'pending' ? 'codexStatsPending' : last.outcome === 'success' ? 'codexStatsSuccess' : 'codexStatsFailure')])
     if (last.miss) rows.push(['codexStatsMiss', t(last.miss === 'cold' ? 'codexStatsCold' : last.miss === 'changed' ? 'codexStatsChanged' : 'codexStatsDisabled')])
+    if (last.kind === 'sse') {
+      if (last.sseReason) rows.push(['codexStatsWhySse', t(Object.hasOwn(sseLabels, last.sseReason) ? sseLabels[last.sseReason] : 'codexStatsOther')])
+      if (!last.zstd && last.plainReason) rows.push(['codexStatsWhyPlain', t(Object.hasOwn(plainLabels, last.plainReason) ? plainLabels[last.plainReason] : 'codexStatsOther')])
+    }
   } else rows.push(['codexStatsLast', t('codexStatsNone')])
   rows.push(['codexStatsSockets', data.openSockets], ['codexStatsBypass', data.bypassRoutes], ['codexStatsProtected', data.protectedRoutes])
   if (data.protectUntil !== undefined) rows.push(['codexStatsProtectUntil', formatInstant(data.protectUntil)])
@@ -128,14 +150,19 @@ function share(part: number, total: number) {
 
 export function CodexStatsValues({ snapshot: s, t }: { snapshot: CodexMetricsSnapshot; t: Props['t'] }) {
   const d = s.diagnostics
+  const sseRows = reasonRows(sseLabels, d?.sseReasons)
+  const plainRows = reasonRows(plainLabels, d?.plainReasons)
   const attempts: Rows = [
     ['codexStatsRequests', s.requests], ['codexStatsFailedRequests', s.failed],
     ['codexStatsSse', s.sse], ['codexStatsWebSocket', s.websocket], ['codexStatsIncremental', s.incremental],
   ]
   const bytes: Rows = [['codexStatsBaseline', s.baselineBytes], ['codexStatsSent', s.sentBytes]]
   if (d) {
+    if (d.pending !== undefined) attempts.push(['codexStatsInFlight', d.pending])
+    if (d.incrementalPending !== undefined) attempts.push(['codexStatsDeltaPending', d.incrementalPending])
     attempts.push(['codexStatsDeltaShare', share(s.incremental, s.websocket)],
-      ['codexStatsDeltaSuccess', d.incrementalSuccess], ['codexStatsDeltaRate', share(d.incrementalSuccess, s.incremental)],
+      ['codexStatsDeltaSuccess', d.incrementalSuccess],
+      [d.incrementalPending === undefined ? 'codexStatsDeltaRate' : 'codexStatsSettledRate', share(d.incrementalSuccess, s.incremental - (d.incrementalPending ?? 0))],
       ['codexStatsReuseCount', d.reused], ['codexStatsReuseShare', share(d.reused, s.websocket)])
     const saved = d.zstdBaselineBytes - d.zstdSentBytes
     bytes.push(['codexStatsDeltaSaved', d.incrementalSavedBytes], ['codexStatsZstdCount', d.zstdRequests],
@@ -147,6 +174,12 @@ export function CodexStatsValues({ snapshot: s, t }: { snapshot: CodexMetricsSna
   return <div style={{ fontSize: 12, lineHeight: '18px', overflowWrap: 'anywhere' }}>
     {d && <TransportSnapshot data={d} t={t} />}
     <StatsGroup title="codexStatsAttempts" rows={attempts} t={t} />
+    {sseRows.length > 0 && <>
+      <StatsGroup title="codexStatsSseReasons" rows={sseRows} t={t} />
+      <div style={secondary}>{t('codexStatsSseHint')}</div>
+    </>}
+    {s.sse > 0 && !d?.sseReasons && <div style={secondary}>{t('codexStatsNoReasons')}</div>}
+    {plainRows.length > 0 && <StatsGroup title="codexStatsPlainReasons" rows={plainRows} t={t} />}
     <StatsGroup title="codexStatsBytes" rows={bytes} t={t} />
     {d && <div style={secondary}>{t('codexStatsBytesHint')}</div>}
     <StatsGroup title="codexStatsTokens" t={t} rows={[
