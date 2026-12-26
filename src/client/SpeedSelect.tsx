@@ -150,17 +150,22 @@ export function fastDescriptionKey(tier: SpeedTier, provider: string | undefined
   return provider === 'claude' ? 'speedFastDescriptionClaude' : 'speedFastDescription'
 }
 
-/**
- * The composer Speed control: a trigger reading `速度 · 快速`/`速度 · 标准`
- * that opens a two-row menu (standard/fast with descriptions, check mark on
- * the current tier). Mount and every open reload the host state so a model
- * switch made since the last open self-corrects.
- */
+/** The icon is decorative; the trigger keeps its full localized accessible name. */
+export function SpeedLabel({ tierName }: { tierName: string }) {
+  return <>
+    <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 20 20"
+      fill="var(--dsw-alias-brand-primary, currentColor)">
+      <path d="M11.4 1.7c.5-.6 1.5-.1 1.3.7L11 8h4.3c.8 0 1.1.8.6 1.4l-7.3 8.9c-.5.6-1.5.1-1.3-.7L9 12H4.7c-.8 0-1.1-.8-.6-1.4z" />
+    </svg>
+    {tierName}
+  </>
+}
+
 /** How often the control re-reads the host state (model switches arrive only by asking). */
 const POLL_INTERVAL_MS = 3000
 
 /**
- * The composer Speed control: a trigger reading `速度 · 快速`/`速度 · 标准`
+ * The composer Speed control: a lightning bolt and the current tier
  * that opens a two-row menu (standard/fast with descriptions, check mark on
  * the current tier). The host pushes nothing on a model switch, so the
  * control re-reads on a slow poll with a single-flight guard; a failed read
@@ -247,7 +252,8 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
     translate(tier === 'fast' ? 'speedFast' : 'speedStandard')
   const tierDescription = (tier: SpeedTier): string =>
     translate(fastDescriptionKey(tier, state.provider))
-  const triggerLabel = `${translate('speed')} · ${tierName(state.tier)}`
+  const currentTier = tierName(state.tier)
+  const triggerLabel = `${translate('speed')} · ${currentTier}`
 
   return (
     <div
@@ -288,6 +294,7 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
         style={styles.trigger}
         aria-haspopup="menu"
         aria-expanded={open}
+        aria-label={triggerLabel}
         title={triggerLabel}
         disabled={busy}
         onClick={() => {
@@ -295,7 +302,7 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
           else show()
         }}
       >
-        {triggerLabel}
+        <SpeedLabel tierName={currentTier} />
       </button>
     </div>
   )
@@ -304,6 +311,7 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
 const styles: Record<string, CSSProperties> = {
   root: { position: 'relative', display: 'inline-flex' },
   trigger: {
+    display: 'inline-flex', alignItems: 'center', gap: 4,
     border: '0.5px solid var(--dsw-alias-border-l3)', borderRadius: 'var(--dsw-radius-sm, 8px)',
     background: 'var(--dsh-subscription-speed-hover, transparent)', color: 'var(--dsw-alias-label-secondary)',
     font: 'inherit', fontSize: 12, lineHeight: '18px',
