@@ -7,7 +7,30 @@ overlay.yml
 .pnpm-store
 .worktrees
 
-# Device screenshots and session logs can contain account identifiers.
-/releases/*/evidence/
-/releases/*/G-acceptance.zh.md
-/releases/*/G-verification.zh.md
+# Local tests, fixtures and their configuration
+test/
+tests/
+__tests__/
+__fixtures__/
+__mocks__/
+__snapshots__/
+*.spec.*
+*.test.*
+*.bench.*
+tsconfig.test*.json
+playwright.config.*
+vitest.config.*
+jest.config.*
+
+# Manual probes, benchmarks, device evidence and local candidates
+/scripts/manual/
+/docs/phase[0-9]*
+/docs/upstream/
+/releases/
+coverage/
+.nyc_output/
+test-results/
+playwright-report/
+blob-report/
+*.tap
+*.lcov

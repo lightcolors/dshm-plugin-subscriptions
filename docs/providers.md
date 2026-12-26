@@ -12,6 +12,7 @@ The adapter projects history per request without rewriting the saved conversatio
 
 Tool results are paired within the same assistant turn. A reused ID in a later turn receives a request-local alias shared by the call and its result. If several parallel calls in one turn share an ID, all their outcomes are marked unknown rather than guessed from arrival order. An unknown outcome is not proof of failure; check external state before repeating side effects. When a model is known to accept text only, images in user messages and tool results become text placeholders; the original attachments are unchanged.
 
+**Scope**: these isolation rules apply only to requests sent by this plugin. When you switch to built-in DeepSeek, the host adapter controls which history it forwards. For strict separation, start a fresh session and copy only the text you want to share.
 
 ## ChatGPT (Codex)
 

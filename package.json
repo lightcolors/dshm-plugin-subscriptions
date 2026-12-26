@@ -2,7 +2,7 @@
   "name": "dshm-plugin-subscriptions",
   "private": true,
   "version": "0.11.1",
-  "description": "Use ChatGPT (Codex), Claude, Grok, GitHub Copilot, Google AI Ultra, Kimi Code, GLM Coding Plan and Qwen subscriptions in DSHM on HarmonyOS.",
+  "description": "Use ChatGPT (Codex), Claude, Grok, GitHub Copilot, Google AI Ultra, Kimi Code, GLM Coding Plan and Qwen subscriptions in DSHM.",
   "license": "MIT",
   "repository": {
     "type": "git",

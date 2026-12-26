@@ -1,8 +1,8 @@
-# 在鸿蒙版 DSHM 中使用订阅
+# DSHM Plugin Subscriptions
 
 [项目首页](README.md) · [技术文档](docs/README.zh.md) · [English](README.md#english)
 
-本项目 fork 自 [V1ki/dsh-plugin-subscriptions](https://github.com/V1ki/dsh-plugin-subscriptions)，现面向 HarmonyOS 独立维护，遵循 [MIT 许可证](LICENSE)。鸿蒙版使用私有本地包 `dshm-plugin-subscriptions`，请勿按包名从 npm 安装。
+本项目 fork 自 [V1ki/dsh-plugin-subscriptions](https://github.com/V1ki/dsh-plugin-subscriptions)，现独立维护，遵循 [MIT 许可证](LICENSE)。`dshm-plugin-subscriptions` 是私有本地包，请勿按包名从 npm 安装。
 
 ## 启用前先核对版本
 
@@ -48,7 +48,10 @@ Codex 子代理的速度在 **编辑模型列表 → 子代理默认速度** 中
 
 ## 遇到异常时
 
+**回复迟迟没有正文**：打开 Codex 统计，对照首个响应事件、首个输出和首段正文。已有输出但没有正文，可能正在推理或生成工具参数。也可以让助手调用 `subscriptions_diagnostics` 查看本次插件加载以来的汇总；它不会联网查询账号权益，重启后计数清零。
 
+**中途断开连接**：没有看到回复不代表请求没有送达。涉及写文件、发送消息等操作时，先核实结果，避免重复执行。
 
+**需要切换到其他服务商**：同一会话可能继续携带原有历史。敏感内容请用新会话隔离，只复制允许共享的部分，尤其是在切回内置 DeepSeek 路由时。
 
 **提交问题报告**：附上设备形态、DSHM 与插件版本、模型、复现步骤和脱敏错误即可。不要上传账号凭据、授权回调地址、设备码、配置备份或完整会话。[配置与本地存储](docs/configuration-and-storage.zh.md)
