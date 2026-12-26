@@ -14,9 +14,9 @@
 
 ## Build
 
+Run these commands at the repository root with a full Node.js and pnpm toolchain. The DSHM on-device installer wrapper is not a general-purpose pnpm CLI. Do not run these commands in a DSH profile directory.
+
 ```sh
-pnpm install        # install dependencies (CI uses: pnpm install --frozen-lockfile)
-pnpm build          # Rebuild lib/ from source
-pnpm test           # Rebuild lib-test/ and run the compiled specs
-```
+pnpm install --frozen-lockfile  # Install project dependencies
+pnpm build                      # Rebuild lib/ from source
 ```

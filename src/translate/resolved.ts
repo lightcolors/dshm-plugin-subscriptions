@@ -318,7 +318,7 @@ export async function resolveImages(
     : block.type === 'tool-result' && block.content.some(hasRetainedImage)
   if (!textOnly && attachments === undefined && messages.some(message => message.content.some(hasRetainedImage))) {
     throw llmErrorFromFailure({
-      message: 'dsh-plugin-subscriptions: the request carries an image but no attachments service is mounted; '
+      message: 'dshm-plugin-subscriptions: the request carries an image but no attachments service is mounted; '
         + 'image input requires the harness attachment store',
       code: 'UNSUPPORTED',
     })

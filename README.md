@@ -7,7 +7,9 @@
 
 ## 第一次使用
 
-本仓库是插件源码，不是 DSHM 应用安装包。鸿蒙版仍使用包名 `dsh-plugin-subscriptions`。**仅凭包名从 npm 安装，拿到的可能是原项目版本。** 请先确认构建来源，不要在同一个 DSHM 配置中同时加载两个版本。
+鸿蒙版的包名是 `dshm-plugin-subscriptions`。这是供本地构建、验证的私有插件包，不是 DSHM 应用安装包。请按[开发指南](docs/development.zh.md)构建，并确认宿主支持加载本地插件。不要从 npm 按包名安装。
+
+**旧版迁移：** 上游和早期鸿蒙候选版使用 `dsh-plugin-subscriptions`。新包不会按旧包名自动升级。切换前请备份配置和旧包，先停用旧版，再启用新版。两个版本共用订阅数据，不能同时加载。
 
 插件启用后：
 
@@ -27,7 +29,7 @@
 ## 开发与验证
 
 
-在具备 Node.js 和完整 pnpm 工具链的开发环境中：
+请在具备 Node.js 和完整 pnpm 工具链的开发环境中，从仓库根目录执行以下命令。DSHM 端侧用于安装插件的 pnpm 包装命令不能替代完整工具链。
 
 ```sh
 pnpm install --frozen-lockfile
@@ -37,9 +39,11 @@ pnpm build
 
 ## English
 
-**DSHM Subscriptions** is an independently maintained HarmonyOS fork of [V1ki/dsh-plugin-subscriptions](https://github.com/V1ki/dsh-plugin-subscriptions). Sign in under **Settings → Subscriptions**, then choose a model in the composer. For supported Codex models, use **Model → Speed** or `/fast`. Ultrafast uses more quota and applies only to this session.
+**DSHM Subscriptions** is an independently maintained HarmonyOS fork of [V1ki/dsh-plugin-subscriptions](https://github.com/V1ki/dsh-plugin-subscriptions). The private package `dshm-plugin-subscriptions` is for [local builds](docs/development.md), not installation by name from npm.
 
-This fork keeps the upstream package name. Check the build source and load only one copy. Local validation focuses on HarmonyOS PC. See the [English reference](docs/README.md) for provider and account settings.
+**Migrating from the upstream plugin or an earlier HarmonyOS build?** The new package does not automatically replace `dsh-plugin-subscriptions`. Back up the old build and configuration, then disable the old plugin before enabling the new one. Both use the same subscription data. Do not load them together.
+
+Once enabled, sign in under **Settings → Subscriptions**, then choose a model in the composer. For supported Codex models, use **Model → Speed** or `/fast`. Ultrafast uses more quota and applies only to this session. See the [English reference](docs/README.md) for provider and account settings.
 
 ## 许可与致谢
 

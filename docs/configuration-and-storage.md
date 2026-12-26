@@ -2,17 +2,17 @@
 
 English | [中文](./configuration-and-storage.zh.md) · [Docs](./README.md) · [README](../README.md)
 
-This reference covers the plugin YAML configuration schema, environment variables, and on-disk state stored under `~/.dsh/plugins/subscriptions/`.
+This reference covers the plugin YAML configuration schema, environment variables, and local storage. Here `~/.dsh` stands for the host's DSH home. Its location may differ on HarmonyOS. The package rename does not change the `plugins/subscriptions/` data directory.
 
 For UI-managed account aliases, pool allowlists, and independent account model entries, see [Account and model management](./account-management.md). For pool scheduling and rate-limit behavior, see [Pool and rate limits](./pool-and-rate-limits.md).
 
 ## Plugin YAML Configuration
 
-Configure the plugin under its entry in your DSH composition (`name: dsh-plugin-subscriptions`). All fields are validated by the Schemastery `Config` schema in `src/index.ts`.
+The example below describes the existing `llm-subscriptions` entry for `dshm-plugin-subscriptions`. Do not add a second entry when migrating from the old package. The `Config` schema in `src/index.ts` validates these fields. See [local builds and migration](./development.md) before switching versions.
 
 ```yaml
 - id: llm-subscriptions
-  name: dsh-plugin-subscriptions
+  name: dshm-plugin-subscriptions
   config:
     providers: [codex, claude, grok, copilot, google-ai-ultra, kimi, glm, qwen]
     # glm:

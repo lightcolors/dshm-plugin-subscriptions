@@ -10,7 +10,7 @@ import { defineConfig } from 'tsdown'
 import clientConfig from './tsdown.config.ts'
 
 export default defineConfig([{
-  name: 'dsh-plugin-subscriptions',
+  name: 'dshm-plugin-subscriptions',
   entry: { index: 'src/index.ts' },
   outDir: 'lib',
   format: ['esm'],

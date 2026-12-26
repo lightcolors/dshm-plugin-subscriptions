@@ -146,7 +146,7 @@ export async function grokFlow(): Promise<FlowSpec> {
         state,
         nonce,
         plan: 'generic',
-        referrer: 'dsh-plugin-subscriptions',
+        referrer: 'dshm-plugin-subscriptions',
       })
       return `${discovery.authorizationEndpoint}?${params.toString()}`
     },

@@ -14,9 +14,9 @@
 
 ## 构建
 
+请在具备完整 Node.js 和 pnpm 工具链的环境中，从仓库根目录执行下列命令。DSHM 端侧的插件安装包装命令不能替代完整的 pnpm。不要在宿主的配置目录中执行这些命令。
+
 ```sh
-pnpm install        # 安装依赖（CI 中使用：pnpm install --frozen-lockfile）
-pnpm build          # 从源码重新生成 lib/
-pnpm test           # 重新生成 lib-test/ 并运行测试
-```
+pnpm install --frozen-lockfile  # 按锁文件安装项目依赖
+pnpm build                      # 从源码重新生成 lib/
 ```

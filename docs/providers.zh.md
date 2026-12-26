@@ -2,7 +2,7 @@
 
 [English](./providers.md) · [文档目录](./README.zh.md)
 
-本文档汇总 `dsh-plugin-subscriptions` 各订阅服务商的认证流程、上游端点、协议细节与高级选项。YAML 配置项与本地存储路径请见[配置与本地存储](./configuration-and-storage.zh.md)；多账号故障切换与冷却策略请见[账号池与限流机制](./pool-and-rate-limits.zh.md)。
+本文档汇总 `dshm-plugin-subscriptions` 各订阅服务商的认证流程、上游端点、协议细节与高级选项。YAML 配置项与本地存储路径请见[配置与本地存储](./configuration-and-storage.zh.md)；多账号故障切换与冷却策略请见[账号池与限流机制](./pool-and-rate-limits.zh.md)。
 
 ---
 

@@ -1,10 +1,10 @@
 /**
- * dsh-plugin-subscriptions: register OAuth-subscription LLM providers
+ * dshm-plugin-subscriptions: register OAuth-subscription LLM providers
  * (ChatGPT/Codex, Claude, Grok, GitHub Copilot, Google AI Ultra) on `ctx.llm`, and expose the `/subscriptions-auth`
  * RPC channel the web Settings page uses to run the logins. The token store
  * lives at `~/.dsh/plugins/subscriptions/auth.json`; the channel registers only when
  * a host `connection` service exists, so headless compositions load fine.
- * @module dsh-plugin-subscriptions
+ * @module dshm-plugin-subscriptions
  */
 
 import type { Context } from '@deepseek-ai/cordis'
@@ -201,7 +201,7 @@ export type { RateLimitConfig, RateLimitWait } from './providers/rate-limit.js'
 export type { ProviderStatus } from './auth/rpc.js'
 export type { GoogleAiUltraSession, ClaudeSession, CodexSession, CopilotSession, GrokSession, ProviderId } from './auth/store.js'
 
-export const name = 'dsh-plugin-subscriptions'
+export const name = 'dshm-plugin-subscriptions'
 export const inject = ['llm']
 
 /** Default maximum provider idle time while one stream read is outstanding. */
@@ -1215,7 +1215,7 @@ export function apply(ctx: Context, config: Config): void {
   // refresh) must survive links where one TCP handshake exceeds Node's 250ms
   // Happy Eyeballs attempt budget; see MIN_CONNECT_ATTEMPT_TIMEOUT_MS.
   const previousAttemptTimeout = ensureConnectAttemptTimeout()
-  ctx.effect(() => () => { restoreConnectAttemptTimeout(previousAttemptTimeout) }, 'dsh-plugin-subscriptions: connect attempt timeout')
+  ctx.effect(() => () => { restoreConnectAttemptTimeout(previousAttemptTimeout) }, 'dshm-plugin-subscriptions: connect attempt timeout')
   const preferences = new ProviderSettingsStore()
   // The Settings toggle's explicit choice wins over `pool.cooldown`; absent
   // means "follow the config", so a YAML-only profile stays single-sourced.
@@ -1252,7 +1252,7 @@ export function apply(ctx: Context, config: Config): void {
   const flows = new OAuthFlowManager()
   const deviceFlows = new DeviceFlowManager()
   const onWarn = (message: string): void => {
-    ctx.logger.warn(`dsh-plugin-subscriptions: ${message}`)
+    ctx.logger.warn(`dshm-plugin-subscriptions: ${message}`)
   }
   // Optional: resolves ImageBlock references to bytes for vision-capable
   // models. Resolved per request — the attachments service may start after
@@ -1373,7 +1373,7 @@ export function apply(ctx: Context, config: Config): void {
   // arrive before it has loaded are applied once it has. Dispose saves what
   // is pending.
   const usageStore = new WindowStore({ onWarn })
-  ctx.effect(() => () => usageStore.dispose(), 'dsh-plugin-subscriptions: usage window store')
+  ctx.effect(() => () => usageStore.dispose(), 'dshm-plugin-subscriptions: usage window store')
   // The provider total from before tracking: folded once from DSH's
   // session history, which only `sessionQuery` reads. The service is
   // optional (headless profiles have none), so the scan waits for it.
@@ -1393,12 +1393,12 @@ export function apply(ctx: Context, config: Config): void {
   ctx.inject(['sessionQuery', 'sessionPersistence'], queryCtx => {
     queryCtx.effect(
       () => preTracking.attach(queryCtx.get('sessionQuery') as HostSessionQuery),
-      'dsh-plugin-subscriptions: earlier usage history scan',
+      'dshm-plugin-subscriptions: earlier usage history scan',
     )
   })
   // Usage inspection does not fetch quota or make provider requests.
   const usageService = new UsageService({ store: usageStore, preTracking })
-  ctx.effect(() => () => { usageService.dispose() }, 'dsh-plugin-subscriptions: usage service')
+  ctx.effect(() => () => { usageService.dispose() }, 'dshm-plugin-subscriptions: usage service')
   const onRequestEnd = (end: RequestEnd): void => { usageStore.recordRequest(end) }
   const googleCooldowns = new GoogleAllowanceCooldowns()
   const googleCredentials = () => resolveGoogleAiUltraCredentials(preferences.get('google-ai-ultra'), config.googleAiUltra)
@@ -1497,7 +1497,7 @@ export function apply(ctx: Context, config: Config): void {
           },
         })
         codexAdapter = adapter
-        ctx.effect(() => () => adapter.dispose(), 'dsh-plugin-subscriptions: codex connections')
+        ctx.effect(() => () => adapter.dispose(), 'dshm-plugin-subscriptions: codex connections')
         adapters.set('codex', adapter)
         handles.set('codex', register('codex', adapter))
         break
@@ -2103,7 +2103,7 @@ export function apply(ctx: Context, config: Config): void {
     speedBySessionModel.clear()
     forgetSpeedTable()
     ultrafastRoutes.clear()
-  }, 'dsh-plugin-subscriptions: login attempts and session caches')
+  }, 'dshm-plugin-subscriptions: login attempts and session caches')
   registerAuthRpc(ctx, authController, speed, {
     get: () => proxyGetConfig(),
     set: input => proxySetConfig(input),
@@ -2243,7 +2243,7 @@ export function apply(ctx: Context, config: Config): void {
       await adapter.listOwnModels(provider, undefined, signal)
     }))
   }, () => onWarn('background model catalog refresh failed; next automatic attempt is in one hour')),
-  'dsh-plugin-subscriptions: hourly model catalog refresh')
+  'dshm-plugin-subscriptions: hourly model catalog refresh')
 
   // Proactively keep keychain-bound Claude accounts synced with Claude Code's
   // own store (Keychain/file) every 5 minutes, so a session left idle between
@@ -2264,7 +2264,7 @@ export function apply(ctx: Context, config: Config): void {
       }).catch(() => {}).finally(() => { syncing = false })
     }, 5 * 60_000)
     syncTimer.unref()
-    ctx.effect(() => () => { stopped = true; clearInterval(syncTimer) }, 'dsh-plugin-subscriptions: claude background sync timer')
+    ctx.effect(() => () => { stopped = true; clearInterval(syncTimer) }, 'dshm-plugin-subscriptions: claude background sync timer')
   }
 
   // `web` is optional on headless/minimal compositions. Register Codex behind

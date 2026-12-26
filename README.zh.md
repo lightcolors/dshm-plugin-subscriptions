@@ -2,7 +2,13 @@
 
 [项目首页](README.md) · [技术文档](docs/README.zh.md) · [English](README.md#english)
 
-本项目 fork 自 [V1ki/dsh-plugin-subscriptions](https://github.com/V1ki/dsh-plugin-subscriptions)，现面向 HarmonyOS 独立维护，遵循 [MIT 许可证](LICENSE)。以下步骤适用于已启用本插件的 DSHM。两个版本的包名相同，切换版本前请确认来源，并保留原版本以便回退。
+本项目 fork 自 [V1ki/dsh-plugin-subscriptions](https://github.com/V1ki/dsh-plugin-subscriptions)，现面向 HarmonyOS 独立维护，遵循 [MIT 许可证](LICENSE)。鸿蒙版使用私有本地包 `dshm-plugin-subscriptions`，请勿按包名从 npm 安装。
+
+## 启用前先核对版本
+
+1. 从本仓库[构建本地插件](docs/development.zh.md)，核对包名和版本，确认当前宿主支持加载本地构建。构建本身不会安装插件。
+2. 如果正在使用上游或旧版鸿蒙包 `dsh-plugin-subscriptions`，请先备份配置和旧包，再停用旧版。**改名不会自动替换旧版，两个版本共用订阅数据，请勿同时启用。**
+3. 通过宿主支持的本地插件管理方式加载新包，按提示重启。在 **设置 → 插件** 中核对仅启用新版，再进入 **设置 → 订阅**。需要回退时，先停用新版，再恢复旧版。
 
 ## 连接第一个账号
 

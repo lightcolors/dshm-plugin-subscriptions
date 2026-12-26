@@ -2,7 +2,7 @@
 
 [中文](./providers.zh.md) · [Documentation](./README.md)
 
-Per-provider authentication, upstream endpoints, wire quirks, and advanced options for `dsh-plugin-subscriptions`. For YAML config keys and local storage paths, see [Configuration and storage](./configuration-and-storage.md); for multi-account failover and cooldowns, see [Pool and rate limits](./pool-and-rate-limits.md).
+Per-provider authentication, upstream endpoints, wire quirks, and advanced options for `dshm-plugin-subscriptions`. For YAML config keys and local storage paths, see [Configuration and storage](./configuration-and-storage.md); for multi-account failover and cooldowns, see [Pool and rate limits](./pool-and-rate-limits.md).
 
 ---
 

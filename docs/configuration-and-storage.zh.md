@@ -2,17 +2,17 @@
 
 [English](./configuration-and-storage.md) | 中文 · [文档索引](./README.zh.md) · [README](../README.zh.md)
 
-本文档说明插件的 YAML 配置 Schema、环境变量，以及存储在 `~/.dsh/plugins/subscriptions/` 下的全部本地数据文件。
+本文档说明插件的 YAML 配置、环境变量和本地存储。下文的 `~/.dsh` 代表宿主使用的 DSH 主目录，鸿蒙设备上的实际位置可能不同。包名变更不会改变其下的 `plugins/subscriptions/` 数据目录。
 
 界面中管理的账号别名、账号池模型白名单与独立账号模型入口，请参阅[账号与模型管理](./account-management.zh.md)。账号池调度与限流策略，请参阅[模型池、付费额度兜底与限流处理](./pool-and-rate-limits.zh.md)。
 
 ## 插件 YAML 配置
 
-在 DSH 编排配置中的插件条目下配置本插件（`name: dsh-plugin-subscriptions`）。所有字段均由 `src/index.ts` 中的 Schemastery `Config` Schema 校验。
+以下示例描述 `dshm-plugin-subscriptions` 的 `llm-subscriptions` 配置条目。迁移旧版时不要重复添加条目。所有字段均由 `src/index.ts` 中的 Schemastery `Config` Schema 校验。切换版本前请先看[本地构建和迁移说明](./development.zh.md)。
 
 ```yaml
 - id: llm-subscriptions
-  name: dsh-plugin-subscriptions
+  name: dshm-plugin-subscriptions
   config:
     providers: [codex, claude, grok, copilot, google-ai-ultra, kimi, glm, qwen]
     # glm:

@@ -13,7 +13,7 @@
  * adapter contributes one {@link RateLimitResetReader} built from the parsing
  * primitives here.
  *
- * @module dsh-plugin-subscriptions/providers/rate-limit
+ * @module dshm-plugin-subscriptions/providers/rate-limit
  */
 
 import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
