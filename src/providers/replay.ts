@@ -4,6 +4,12 @@ import type { AccountAwareAdapter } from './accounts.js'
 
 const REPLAY_KIND = 'subscriptions-account-replay'
 
+// Remember the picker route without adding local account aliases to the wire body.
+const publicModels = new WeakMap<GenerateOptions, string>()
+export function publicModelId(options: GenerateOptions): string {
+  return publicModels.get(options) ?? options.model
+}
+
 /** A usage chunk as the adapters yield it. */
 export type UsageChunk = Extract<StreamChunk, { type: 'usage' }>
 
@@ -65,7 +71,9 @@ export async function* streamAccountWithReplay(
   })
   let usage: UsageChunk | undefined
   try {
-    for await (const chunk of adapter.streamAccount({ ...options, model, messages }, account)) {
+    const request = { ...options, model, messages }
+    if (model !== options.model) publicModels.set(request, options.model)
+    for await (const chunk of adapter.streamAccount(request, account)) {
       if (chunk.type === 'usage') usage = chunk
       if (chunk.type === 'finish' && chunk.replayState !== undefined) {
         yield { ...chunk, replayState: { ...chunk.replayState, response: {

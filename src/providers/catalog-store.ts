@@ -96,6 +96,8 @@ function sanitizeModel(value: unknown): DiscoveredModel | undefined {
   if (thinkingType !== undefined && thinkingType !== 'enabled' && thinkingType !== 'adaptive') return undefined
   const fastTier = raw.fastTier
   if (fastTier !== undefined && typeof fastTier !== 'boolean') return undefined
+  const ultrafastTier = raw.ultrafastTier
+  if (ultrafastTier !== undefined && typeof ultrafastTier !== 'boolean') return undefined
   const copilotWire = raw.copilotWire
   if (copilotWire !== undefined && copilotWire !== 'chat-completions' && copilotWire !== 'responses') {
     return undefined
@@ -121,6 +123,7 @@ function sanitizeModel(value: unknown): DiscoveredModel | undefined {
     ...reasoning === undefined ? {} : { reasoning },
     ...thinkingType === undefined ? {} : { thinkingType: thinkingType as 'enabled' | 'adaptive' },
     ...fastTier === undefined ? {} : { fastTier },
+    ...ultrafastTier === undefined ? {} : { ultrafastTier },
     ...copilotWire === undefined ? {} : { copilotWire: copilotWire as 'chat-completions' | 'responses' },
     ...copilotResponses === undefined ? {} : { copilotResponses },
     ...inputModalities === undefined ? {} : { inputModalities: [...inputModalities] as ('text' | 'image')[] },

@@ -24,6 +24,7 @@ import type { FlowSpec } from '../auth/oauth-flow.js'
 import { accountKeyOf, type CodexSession } from '../auth/store.js'
 import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
+import { publicModelId } from './replay.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
 import { resolveImages } from '../translate/resolved.js'
 import { projectToolHistory, reconcileResponsesToolCalls, toolMessageCallId, UNKNOWN_TOOL_OUTCOME } from '../translate/history.js'
@@ -125,9 +126,11 @@ const CODEX_MODALITIES: readonly ('text' | 'image')[] = ['text', 'image']
  */
 export const CODEX_FAST_SERVICE_TIER = 'priority'
 const CODEX_FAST_SPEED_TIER = 'fast'
+export const CODEX_ULTRAFAST_SERVICE_TIER = 'ultrafast'
 
-/** One session's speed choice: standard routing or the fast (priority) tier. */
-export type CodexSpeedTier = 'standard' | 'fast'
+export type CodexSpeedTier = 'standard' | 'fast' | 'ultrafast'
+/** Preserve the original boolean contract: false = standard, true = priority. */
+type CodexRequestSpeed = boolean | 'ultrafast'
 
 /** Static codex flow facts for the OAuth flow engine. */
 export const codexFlow: FlowSpec = {
@@ -544,7 +547,7 @@ interface CodexWireModel {
  * wire value, or the legacy `additional_speed_tiers` "fast" entry.
  */
 function supportsFastTier(entry: CodexWireModel): boolean {
-  return (entry.service_tiers ?? []).some(tier => tier.id === CODEX_FAST_SERVICE_TIER)
+  return (entry.service_tiers ?? []).some(tier => tier?.id === CODEX_FAST_SERVICE_TIER)
     || (entry.additional_speed_tiers ?? []).includes(CODEX_FAST_SPEED_TIER)
 }
 
@@ -616,6 +619,7 @@ export async function fetchCodexModels(
         ? { reasoning: { efforts, ...defaultEffort === undefined ? {} : { defaultEffort } } }
         : {},
       ...supportsFastTier(entry) ? { fastTier: true } : {},
+      ...entry.service_tiers?.some(tier => tier?.id === CODEX_ULTRAFAST_SERVICE_TIER) ? { ultrafastTier: true } : {},
     }
     discovered.push(model)
   }
@@ -674,11 +678,10 @@ export interface CodexAdapterOptions {
   defaultContextWindow?: () => number | undefined
   defaultMaxTokens?: () => number | undefined
   /**
-   * Per-request speed lookup (the composer Speed toggle's host half). Returns
-   * whether this session's current choice sends the model on the fast tier;
-   * absent means every request stays on standard routing.
+   * Per-request speed lookup. Absence means standard routing. An ultrafast
+   * selection still requires the final account's own catalog to opt in.
    */
-  speedFor?: (sessionId: string | undefined, model: string) => Promise<boolean> | boolean
+  speedFor?: (sessionId: string | undefined, model: string, account?: string, route?: string) => Promise<CodexRequestSpeed> | CodexRequestSpeed
 }
 
 const CODEX_CALL_ID_MAX_LENGTH = 64
@@ -747,15 +750,13 @@ export function codexWireEffort(effort: string): string {
 }
 
 /**
- * The Responses request body for one generation. A fast-tier request (the
- * composer Speed toggle, the codex CLI's fast mode) carries
- * `service_tier: priority`; the tier field is omitted entirely otherwise,
- * matching the CLI (it never sends an explicit standard tier).
+ * The Responses request body for one generation. Fast maps to priority;
+ * ultrafast has its own wire id. Never send an explicit standard tier.
  */
 export function codexRequestBody(
   options: GenerateOptions,
   resolved: ResponsesRequestInput,
-  fast: boolean,
+  speed: CodexRequestSpeed,
 ): CodexBody {
   return {
     model: options.model,
@@ -774,7 +775,8 @@ export function codexRequestBody(
     stream: true,
     include: ['reasoning.encrypted_content'],
     ...options.sessionId !== undefined ? { prompt_cache_key: String(options.sessionId) } : {},
-    ...fast ? { service_tier: CODEX_FAST_SERVICE_TIER } : {},
+    ...speed === true ? { service_tier: CODEX_FAST_SERVICE_TIER }
+      : speed === 'ultrafast' ? { service_tier: CODEX_ULTRAFAST_SERVICE_TIER } : {},
   }
 }
 
@@ -1038,30 +1040,27 @@ export class CodexAdapter extends LlmAdapter {
     return (await this.discovered(model, account))?.fastTier === true
   }
 
-  /** Ids of every discovered model with a fast tier (the Speed toggle's visibility list). */
+  /** Read only the named account's catalog. No static or other-account fallback. */
+  async speedCatalog(account: string): Promise<readonly DiscoveredModel[]> {
+    if (!this.options.discovery) return []
+    try {
+      const catalog = await this.catalogFor(account)
+      return await catalog.resolve(() => this.fetchCatalog(account)) ?? []
+    } catch {
+      return []
+    }
+  }
+
+  /** The model settings editor uses the union of Fast-capable models. */
   async fastCapableModels(): Promise<string[]> {
     if (!this.options.discovery) return []
-    // Not logged in → no fast models, so the Speed toggle hides after logout
-    // (mirrors the listModels guard above). Union every account: a fast-capable
-    // model only the non-default lists (e.g. gpt-5.6-sol) must still show Speed.
-    const accounts = (await this.options.tokens.list()).map(entry => entry.key)
-    if (accounts.length === 0) return []
     const seen = new Set<string>()
-    const ids: string[] = []
-    for (const account of accounts) {
-      try {
-        const catalog = await this.catalogFor(account)
-        const models = await catalog.resolve(() => this.fetchCatalog(account))
-        for (const model of models ?? []) {
-          if (model.fastTier !== true || seen.has(model.id)) continue
-          seen.add(model.id)
-          ids.push(model.id)
-        }
-      } catch {
-        // sit out
+    for (const { key } of await this.options.tokens.list()) {
+      for (const model of await this.speedCatalog(key)) {
+        if (model.fastTier) seen.add(model.id)
       }
     }
-    return ids
+    return [...seen]
   }
 
   override async resolveModel(provider: string, model: string): Promise<LlmResolvedModelInfo> {
@@ -1155,7 +1154,15 @@ export class CodexAdapter extends LlmAdapter {
       const modalities = this.options.models.find(entry => entry.id === options.model)?.inputModalities ?? CODEX_MODALITIES
       const history = projectCodexMessages(options.messages)
       const speed = this.options.speedFor
-      const fast = speed !== undefined && await withAbortSignal(async () => speed(options.sessionId, options.model), signal)
+      let tier = speed !== undefined && await withAbortSignal(
+        async () => speed(options.sessionId, options.model, account, publicModelId(options)), signal)
+      // Recheck the actual member, including failover. Never translate a missing
+      // Ultrafast capability into another billable tier or speed up auxiliary work.
+      if (tier === 'ultrafast') {
+        const catalog = account && options.purpose === undefined
+          ? await withAbortSignal(() => this.speedCatalog(account!), signal) : []
+        if (!catalog.some(entry => entry.id === options.model && entry.ultrafastTier === true)) tier = false
+      }
       const last = history.at(-1)
       const directive = this.options.nativeCompact === true && options.purpose === 'compaction'
         && last?.role === 'user' && last.source?.kind !== 'tool' && last.toolCallId === undefined && last.tool_call_id === undefined
@@ -1166,7 +1173,7 @@ export class CodexAdapter extends LlmAdapter {
         this.options.resolveAttachments?.(), signal, undefined, undefined, !modalities.includes('image'))
       const resolved = toResponsesInput(messages, options.system)
       if (directive) resolved.input.push(...toResponsesInput(history.slice(-1)).input)
-      const body = codexRequestBody(options, resolved, fast)
+      const body = codexRequestBody(options, resolved, tier)
       const requestId = deterministicSessionId(options.sessionId)
       const headersFor = (credentials: CodexSession) => ({
         'authorization': `Bearer ${credentials.accessToken}`,

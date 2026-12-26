@@ -95,8 +95,8 @@ export interface VideoBytesResult {
 /** Bare MP4 file names the `video` endpoint accepts (no path separators). */
 const VIDEO_NAME_PATTERN = /^[\w.-]+\.mp4$/
 
-/** One session's speed choice: standard routing or the fast (priority) tier. */
-export type SpeedTier = 'standard' | 'fast'
+/** Ultrafast is a separate, model-bound Codex opt-in, not a reasoning level. */
+export type SpeedTier = 'standard' | 'fast' | 'ultrafast'
 
 /** `speed` endpoint value: the session's choice plus the visibility list. */
 export interface SpeedState {
@@ -104,13 +104,15 @@ export interface SpeedState {
   tier: SpeedTier
   /** Model ids with fast mode: Codex models whose catalog advertises the fast tier, and Claude fast mode models. */
   fastModels: string[]
+  /** Absent on older hosts and when no route advertises Ultrafast. */
+  ultrafastModels?: string[]
 }
 
 /** Session overrides plus persisted subagent model defaults. */
 export interface SpeedController {
   /** Pass the current Codex or Claude model to resolve its remembered speed or a subagent default. */
   speed(sessionId: string, model?: string): Promise<SpeedState>
-  /** Set the session override and remember it for this model across restarts when supplied. */
+  /** Standard/Fast persist by model; Ultrafast is scoped to the session and picker route. */
   setSpeed(sessionId: string, tier: SpeedTier, model?: string): Promise<void>
 }
 
@@ -521,8 +523,8 @@ function readLoginMethod(payload: unknown, provider: ProviderId): LoginMethod | 
 /** Validate the `setSpeed` endpoint's tier. */
 function readSpeedTier(payload: unknown): SpeedTier {
   const tier = (payload as Record<string, unknown>).tier
-  if (tier !== 'standard' && tier !== 'fast') {
-    throw new BadRequest('payload.tier must be "standard" or "fast"')
+  if (tier !== 'standard' && tier !== 'fast' && tier !== 'ultrafast') {
+    throw new BadRequest('payload.tier must be "standard", "fast" or "ultrafast"')
   }
   return tier
 }

@@ -5,9 +5,13 @@ import { dirname } from 'node:path'
 import { dshHomePath } from '@deepseek-ai/dsh-home-paths'
 import type { SpeedTier } from './auth/rpc.js'
 
+// Never make higher-cost Ultrafast implicit in another conversation. Keep the
+// on-disk format readable by releases which reject unknown tier strings.
+type StoredTier = Exclude<SpeedTier, 'ultrafast'>
+
 /** Per-model composer preferences; publish changes only after the atomic save. */
 export class ModelSpeeds {
-  private current = new Map<string, SpeedTier>()
+  private current = new Map<string, StoredTier>()
   private writes: Promise<void> = Promise.resolve()
 
   constructor(private readonly path = dshHomePath('plugins', 'subscriptions', 'model-speeds.json')) {
@@ -23,11 +27,11 @@ export class ModelSpeeds {
     }
   }
 
-  get(model: string): SpeedTier | undefined {
+  get(model: string): StoredTier | undefined {
     return this.current.get(model)
   }
 
-  set(model: string, tier: SpeedTier): Promise<void> {
+  set(model: string, tier: StoredTier): Promise<void> {
     const run = this.writes.then(async () => {
       const next = new Map(this.current).set(model, tier)
       await mkdir(dirname(this.path), { recursive: true })

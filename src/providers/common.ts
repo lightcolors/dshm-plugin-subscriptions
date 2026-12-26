@@ -677,6 +677,8 @@ export interface DiscoveredModel {
   thinkingType?: 'enabled' | 'adaptive'
   /** Codex-specific: the catalog advertises a fast (priority) service tier. */
   fastTier?: boolean
+  /** Codex-specific: ultrafast is independent of the priority tier. */
+  ultrafastTier?: boolean
   /** Copilot-specific: which upstream protocol the model's endpoints speak. */
   copilotWire?: 'chat-completions' | 'responses'
   /**

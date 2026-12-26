@@ -116,7 +116,7 @@ import type { CliVersion, NpmCliVersionCache } from './providers/npm-cli-version
 import { CodexClientVersionCache } from './providers/codex-client-version.js'
 import { CodexWebSearchProvider } from './providers/codex-search.js'
 import { PoolAdapter } from './providers/pool.js'
-import { AccountPreferencesAdapter, accountAllowsPool, accountModelId, parseAccountModelId } from './providers/account-preferences.js'
+import { ACCOUNT_MODEL_PREFIX, AccountPreferencesAdapter, accountAllowsPool, accountModelId, parseAccountModelId } from './providers/account-preferences.js'
 export type { AccountPreferences, ProviderPreferences } from './provider-settings.js'
 import { ImageAccountPool } from './providers/image-pool.js'
 import { registerWithAlias } from './tools/registration.js'
@@ -1305,7 +1305,11 @@ export function apply(ctx: Context, config: Config): void {
     // auth transition also drops the adapter's captured reasoning replay
     // state (isolation is already account-scoped — this is memory hygiene).
     if (provider === 'copilot') copilotAdapter?.clearReplayState()
-    if (provider === 'codex') codexAdapter?.clearConnections(account, cause === 'expired' ? cause : undefined)
+    if (provider === 'codex') {
+      // Login, logout or changing the default may put someone else behind the same route.
+      ultrafastRoutes.clear()
+      codexAdapter?.clearConnections(account, cause === 'expired' ? cause : undefined)
+    }
     if (cause === 'default') accountTokens.get(provider)?.clearRefreshSnapshot(account)
     else accountTokens.get(provider)?.invalidate(account)
     adapters.get(provider)?.clearAccountCatalog(account)
@@ -1334,6 +1338,9 @@ export function apply(ctx: Context, config: Config): void {
   const modelSpeeds = new ModelSpeeds()
   const speedBySession = new Map<string, SpeedTier>()
   const speedBySessionModel = new Map<string, Map<string, SpeedTier>>()
+  // Explicit, higher-cost choices never transfer to a different account alias,
+  // another conversation or a subagent, or change the durable two-tier default.
+  const ultrafastRoutes = new Map<string, Set<string>>()
   const selectedSpeed = (sessionId: string, model?: string): SpeedTier => {
     if (model !== undefined) model = parseAccountModelId(model)?.model ?? model
     const explicit = (model === undefined ? undefined : speedBySessionModel.get(sessionId)?.get(model))
@@ -1474,10 +1481,14 @@ export function apply(ctx: Context, config: Config): void {
           defaultContextWindow: () => preferences.get('codex').contextWindow,
           defaultMaxTokens: () => preferences.get('codex').defaultMaxTokens,
           pool: () => poolAdapter,
-          speedFor: (sessionId: string | undefined, model: string): boolean | Promise<boolean> =>
-            sessionId !== undefined
-            && selectedSpeed(sessionId, model) === 'fast'
-            && adapter.supportsFastTier(model),
+          speedFor: (sessionId, model, account, route = model) => {
+            if (sessionId === undefined) return false
+            if (ultrafastRoutes.get(sessionId)?.has(route)) {
+              const entry = parseAccountModelId(route)
+              return (entry ? entry.account === account && entry.model === model : route === model) ? 'ultrafast' : false
+            }
+            return selectedSpeed(sessionId, model) === 'fast' && adapter.supportsFastTier(model, account)
+          },
         })
         codexAdapter = adapter
         ctx.effect(() => () => adapter.dispose(), 'dsh-plugin-subscriptions: codex connections')
@@ -1891,17 +1902,39 @@ export function apply(ctx: Context, config: Config): void {
     adapter.listModels = async route => (await list(route)).filter(model => preferences.visible(provider, model.id))
   }
 
-  const speed: SpeedController = {
-    async speed(sessionId, model) {
-      const fastModels = await codexAdapter?.fastCapableModels() ?? []
-      const accountPreferences = preferences.get('codex').accounts
-      for (const { key } of await codexTokens?.list() ?? []) {
-        if (!accountPreferences || !Object.hasOwn(accountPreferences, key) || accountPreferences[key].independentEntry !== true) continue
-        for (const model of [...fastModels]) {
-          if (parseAccountModelId(model)) continue
-          if (await codexAdapter?.supportsFastTier(model, key)) fastModels.push(accountModelId(key, model))
+  // Use one catalog read per account for both tiers. A mixed pool may fail over
+  // to any eligible member, so only offer Ultrafast on a unanimous route.
+  const codexSpeeds = async () => {
+    const fast = new Set<string>()
+    const ultra = new Set<string>()
+    const unsupported = new Set<string>()
+    const fastAliases: string[] = []
+    const ultraAliases: string[] = []
+    const policies = preferences.get('codex').accounts
+    for (const { key } of await codexTokens?.list() ?? []) {
+      const policy = policies && Object.hasOwn(policies, key) ? policies[key] : undefined
+      for (const entry of await codexAdapter?.speedCatalog(key) ?? []) {
+        if (entry.id.startsWith(ACCOUNT_MODEL_PREFIX)) continue
+        if (accountAllowsPool(policy, entry.id)) {
+          if (entry.fastTier) fast.add(entry.id)
+          if (entry.ultrafastTier) ultra.add(entry.id)
+          else unsupported.add(entry.id)
+        }
+        if (policy?.independentEntry) {
+          if (entry.fastTier) fastAliases.push(accountModelId(key, entry.id))
+          if (entry.ultrafastTier) ultraAliases.push(accountModelId(key, entry.id))
         }
       }
+    }
+    for (const id of unsupported) ultra.delete(id)
+    if (ultra.size) {
+      for (const alias of await poolAdapter?.modelsForProvider('codex') ?? []) ultra.delete(alias.id)
+    }
+    return { fastModels: [...fast, ...fastAliases], ultrafastModels: [...ultra, ...ultraAliases] }
+  }
+  const speed: SpeedController = {
+    async speed(sessionId, model) {
+      const { fastModels, ultrafastModels } = await codexSpeeds()
       if (claudeAdapter !== undefined) {
         const claudeFast = await claudeAdapter.fastCapableModels()
         fastModels.push(...claudeFast.filter(id => !fastModels.includes(id)))
@@ -1911,20 +1944,36 @@ export function apply(ctx: Context, config: Config): void {
           for (const id of await claudeAdapter.fastCapableModels(key)) fastModels.push(accountModelId(key, id))
         }
       }
+      const routes = ultrafastRoutes.get(sessionId)
+      if (model !== undefined && !ultrafastModels.includes(model)) routes?.delete(model)
       return {
-        tier: model !== undefined && !fastModels.includes(model) ? 'standard' : selectedSpeed(sessionId, model),
+        tier: model !== undefined && routes?.has(model) ? 'ultrafast'
+          : model !== undefined && !fastModels.includes(model) ? 'standard' : selectedSpeed(sessionId, model),
         fastModels,
+        ...(ultrafastModels.length ? { ultrafastModels } : {}),
       }
     },
     async setSpeed(sessionId, tier, model) {
+      if (tier === 'ultrafast') {
+        if (!model || !(await codexSpeeds()).ultrafastModels.includes(model)) {
+          throw new BadRequest('Ultrafast requires a supported Codex model and account')
+        }
+        const routes = ultrafastRoutes.get(sessionId) ?? new Set<string>()
+        routes.add(model)
+        ultrafastRoutes.set(sessionId, routes)
+        return
+      }
       if (model === undefined) {
+        ultrafastRoutes.delete(sessionId)
         speedBySession.set(sessionId, tier)
         if (tier === 'fast') claudeAdapter?.clearFastCooldown()
         return
       }
+      const route = model
       const parsed = parseAccountModelId(model)
       model = parsed?.model ?? model
       await modelSpeeds.set(model, tier)
+      ultrafastRoutes.get(sessionId)?.delete(route)
       const choices = speedBySessionModel.get(sessionId) ?? new Map<string, SpeedTier>()
       choices.set(model, tier)
       speedBySessionModel.set(sessionId, choices)
@@ -2052,6 +2101,7 @@ export function apply(ctx: Context, config: Config): void {
     copilotAdapter?.clearReplayState()
     speedBySession.clear()
     speedBySessionModel.clear()
+    ultrafastRoutes.clear()
   }, 'dsh-plugin-subscriptions: login attempts and session caches')
   registerAuthRpc(ctx, authController, speed, {
     get: () => proxyGetConfig(),
@@ -2164,7 +2214,9 @@ export function apply(ctx: Context, config: Config): void {
       try { validated = validatePreferences(provider, settings) } catch (error) {
         throw new BadRequest(error instanceof Error ? error.message : String(error))
       }
+      const oldAccounts = preferences.get(provider).accounts
       await preferences.set(provider, validated)
+      if (provider === 'codex' && JSON.stringify(oldAccounts) !== JSON.stringify(validated.accounts)) ultrafastRoutes.clear()
       poolAdapter?.invalidate()
       for (const [route, handle] of handles) handle.replace([route])
     },

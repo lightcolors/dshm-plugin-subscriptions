@@ -28,7 +28,7 @@ import { ImageGenerateToolview, createImageLoader } from './ImageGenerateToolvie
 import type { ImageGenerateToolviewInjected } from './ImageGenerateToolview.js'
 import { VideoGenerateToolview, createVideoLoader } from './VideoGenerateToolview.js'
 import type { VideoGenerateToolviewInjected } from './VideoGenerateToolview.js'
-import { SpeedSelect, createSpeedLoader, createSpeedSetter, fastDescriptionKey } from './SpeedSelect.js'
+import { SpeedSelect, createSpeedLoader, createSpeedSetter, fastDescriptionKey, speedNameKey } from './SpeedSelect.js'
 import type { ModelDirectoriesLike, SpeedSelectInjected } from './SpeedSelect.js'
 import { SubscriptionUsageBadge, createCurrentModelReader } from './SubscriptionUsageBadge.js'
 import { SubagentSubscriptionUsageBadge } from './SubagentSubscriptionUsageBadge.js'
@@ -250,7 +250,7 @@ export function apply(ctx: ClientContext): void {
     inject: () => ({ rpc: connection.rpc }),
   }, SubagentSubscriptionUsageBadge))
 
-  // The /fast slash command offers the same Standard/Fast choice as a popup.
+  // The /fast slash command offers the same model-specific tiers as the composer.
   // `available` is synchronous and sees only the session id, so the command
   // stays listed everywhere; `options` throws the friendly gate when the
   // session's current model is not a fast-capable codex or claude model (the same
@@ -272,14 +272,17 @@ export function apply(ctx: ClientContext): void {
         kind: 'popupSelect',
         options: async (session) => {
           const state = await createSpeedLoader(connection, models, session.sessionId)()
-          if (!state.visible) throw new Error(t('commandFastUnavailable'))
-          return ([
-            { id: 'standard', label: t('speedStandard'), detail: t('speedStandardDescription') },
-            { id: 'fast', label: t('speedFast'), detail: t(fastDescriptionKey('fast', state.provider)) },
-          ] as const).map(option => ({ ...option, active: option.id === state.tier }))
+          if (!state.visible || !state.tiers) throw new Error(t('commandFastUnavailable'))
+          return state.tiers.map(id => ({ id, label: t(speedNameKey[id]),
+            detail: t(fastDescriptionKey(id, state.provider)), active: id === state.tier, model: state.model }))
         },
         onSelect: async (option, session) => {
-          await createSpeedSetter(connection, session.sessionId, models)(option.id as 'standard' | 'fast')
+          const { id } = option
+          if (id !== 'standard' && id !== 'fast' && id !== 'ultrafast') return
+          const model = 'model' in option && typeof option.model === 'string' ? option.model : undefined
+          if ((id === 'ultrafast' && !model) || !await createSpeedSetter(connection, session.sessionId, models)(id, model)) {
+            throw new Error(t('commandFastUnavailable'))
+          }
         },
       },
     }), 'dsh-plugin-subscriptions: /fast contribution')
