@@ -120,6 +120,7 @@ import { AccountPreferencesAdapter, accountAllowsPool, accountModelId, parseAcco
 export type { AccountPreferences, ProviderPreferences } from './provider-settings.js'
 import { ImageAccountPool } from './providers/image-pool.js'
 import { registerWithAlias } from './tools/registration.js'
+import { createDiagnosticsTool } from './tools/diagnostics.js'
 import { buildAccountPools, poolKey } from './providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef } from './providers/pool-family.js'
 import { PoolHealthRegistry } from './providers/pool-health.js'
@@ -2237,6 +2238,14 @@ export function apply(ctx: Context, config: Config): void {
   // x_search and video_generate follow the grok provider; image_generate
   // prefers the codex provider and falls back to grok.
   ctx.inject(['tools'], (toolsCtx) => {
+    registerWithAlias(toolsCtx.tools, createDiagnosticsTool({
+      accounts(provider) {
+        const tokens = accountTokens.get(provider)
+        return tokens && authController.accountDiagnostics(provider, tokens.managedKeys())
+      },
+      codex: () => codexAdapter && codexMetrics.snapshot(codexAdapter.diagnostics()),
+      recovery: () => codexMetrics.recoveryCounts(),
+    }))
     const registeredNames = new Map<string, string>()
     if (grokTokens !== undefined) {
       for (const definition of [

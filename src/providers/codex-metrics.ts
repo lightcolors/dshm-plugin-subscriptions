@@ -130,6 +130,12 @@ export class CodexMetrics {
   startHandshake() { return this.timing.startHandshake() }
 
   private readonly events: CodexEvent[] = []
+  // Lifetime event counts are independent of the short UI history and retry counts.
+  private readonly recovery = {
+    closed: 0, handshake: 0, stale: 0, busy: 0, bypass: 0, protected: 0, protect: 0, restored: 0,
+  }
+
+  recoveryCounts() { return { ...this.recovery } }
   private readonly compaction: CompactStats = {
     started: 0, pending: 0, nativeFinished: 0, fallbackFinished: 0, unfinished: 0,
     fullBytes: 0, compactedBytes: 0,
@@ -186,6 +192,7 @@ export class CodexMetrics {
     if (status !== undefined && count(status) && status >= 400 && status < 600) record.status = status
     if (typeof code === 'string') record.code = safeCodes.has(code) ? code : 'OTHER'
     if (kind === 'zstdRejected') this.wire.zstdRejected++
+    if (Object.hasOwn(this.recovery, kind)) this.recovery[kind as keyof typeof this.recovery]++
     this.events.unshift(record)
     if (this.events.length > MAX_EVENTS) this.events.pop()
   }

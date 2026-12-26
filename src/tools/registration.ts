@@ -2,6 +2,7 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 
 /** Tool names owned by this plugin and their collision fallbacks. */
 export const TOOL_ALIASES = {
+  subscriptions_diagnostics: 'dsh_subscriptions_diagnostics',
   x_search: 'dsh_subscriptions_x_search',
   video_generate: 'dsh_subscriptions_video_generate',
   image_generate: 'dsh_subscriptions_image_generate',

@@ -201,6 +201,9 @@ export class AccountTokenManager<S extends TimedSession> {
   /** Canonical keys from the status list only. Do not resolve aliases or load credentials. */
   refreshSnapshot(account: string) { return this.managers.get(account)?.refreshSnapshot() }
 
+  /** Internal join keys only. Never load the store or instantiate a manager for diagnostics. */
+  managedKeys(): string[] { return [...this.managers.keys()] }
+
   clearRefreshSnapshot(account?: string): void {
     if (account !== undefined) this.managers.get(account)?.clearRefreshSnapshot()
     else for (const manager of this.managers.values()) manager.clearRefreshSnapshot()
