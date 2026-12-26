@@ -34,6 +34,39 @@ export function toolResultImagesLabel(callId: string): string {
   return `Images from tool result ${callId}:`
 }
 
+// Track only labels created here, never match against user-authored text. Weak
+// keys keep this provenance off the wire and do not retain turns or images.
+const imageLabelIds = new WeakMap<object, string>()
+
+function imageLabel<T extends 'text' | 'input_text'>(type: T, id: string) {
+  const part = { type, text: toolResultImagesLabel(id) }
+  imageLabelIds.set(part, id)
+  return part
+}
+
+export function translatedImageLabel(block: TranslatableBlock, type: 'text' | 'input_text') {
+  const id = imageLabelIds.get(block)
+  return id === undefined ? undefined : imageLabel(type, id)
+}
+
+/** Only synthetic image turns start with a marked label. Resolve at the wire
+ * boundary, after the provider has allocated IDs for the corresponding calls. */
+export function remapToolImageLabels(item: Record<string, unknown>, normalize: (id: string) => string): Record<string, unknown> {
+  const parts = item.content
+  if (item.role !== 'user' || !Array.isArray(parts) || !imageLabelIds.has(parts[0])) return item
+  let changed: unknown[] | undefined
+  for (const [index, part] of parts.entries()) {
+    const id = imageLabelIds.get(part)
+    if (id === undefined) continue
+    const wireId = normalize(id)
+    if (wireId !== id) {
+      changed ??= parts.slice()
+      changed[index] = imageLabel(part.type, wireId)
+    }
+  }
+  return changed ? { ...item, content: changed } : item
+}
+
 /**
  * Wires with text-only tool outputs receive images in a following user turn.
  * Defer that turn until all consecutive user messages have been processed:
@@ -53,14 +86,14 @@ export function withToolResultImages(messages: readonly TranslatableMessage[]): 
     if (message.role === 'tool') {
       const parts = message.content.filter((part): part is ResolvedImagePart => part.type === 'image' && 'dataBase64' in part)
       if (parts.length > 0) {
-        images.push({ type: 'text', text: toolResultImagesLabel(toolMessageCallId(message)) }, ...parts)
+        images.push(imageLabel('text', toolMessageCallId(message)), ...parts)
       }
     }
     for (const block of message.content) {
       if (block.type !== 'tool-result') continue
       const parts = block.content.filter((part): part is ResolvedImagePart => part.type === 'image' && 'dataBase64' in part)
       if (parts.length > 0) {
-        images.push({ type: 'text', text: toolResultImagesLabel(String(block.toolCallId)) }, ...parts)
+        images.push(imageLabel('text', String(block.toolCallId)), ...parts)
       }
     }
   }

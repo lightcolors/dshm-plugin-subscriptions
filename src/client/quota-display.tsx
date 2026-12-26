@@ -61,6 +61,13 @@ export function useQuotaClock(): number {
   return now
 }
 
+/** Cached values belong to individual rows, not to the whole badge. */
+export function quotaRefreshErrorText(message: string, partial: boolean, t: Translate): string {
+  const network = /^fetch failed( \([A-Z0-9_]+\))?$/i.exec(message)
+  if (!network) return t('usageBadgeRefreshFailed', { message })
+  return t(partial ? 'usageBadgePartialNetworkFailed' : 'usageBadgeNetworkFailed', { code: network[1] ?? '' })
+}
+
 /** Availability is separate from the age of an existing quota snapshot. */
 export function quotaUnavailableText(
   usage: ProviderUsage | undefined,
@@ -82,7 +89,12 @@ function validTimestamp(value: unknown): value is number {
 /** Receipt time is diagnostic only: a successful RPC can still return an old cache. */
 export function usageFreshnessText(usage: ProviderUsage | undefined, failed: boolean, t: Translate, now = Date.now(), provider?: string): string {
   const unavailable = quotaUnavailableText(usage, failed, t, provider)
-  if (unavailable !== undefined) return unavailable
+  if (unavailable !== undefined) {
+    if (usage?.supported && usage.refreshFailed && validTimestamp(usage.retryAt)) {
+      return `${unavailable} · ${t('quotaRetryAt', { date: new Date(usage.retryAt).toLocaleString() })}`
+    }
+    return unavailable
+  }
   const snapshot = usage!
   const time = validTimestamp(snapshot.fetchedAt)
     ? t('quotaFetchedAt', { date: new Date(snapshot.fetchedAt).toLocaleString() })

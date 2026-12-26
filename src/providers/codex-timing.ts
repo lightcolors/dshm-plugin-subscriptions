@@ -1,5 +1,6 @@
 /** Monotonic milliseconds. A missing milestone is not a zero-duration sample. */
 export interface AttemptTiming {
+  firstEventMs?: number
   firstOutputMs?: number
   firstTextMs?: number
   durationMs?: number
@@ -13,7 +14,8 @@ export interface TimingSummary {
 }
 
 export type TimingGroup = 'fresh' | 'reused' | 'sse' | 'compact'
-type Milestone = 'firstOutputMs' | 'firstTextMs' | 'durationMs'
+const milestones = ['firstEventMs', 'firstOutputMs', 'firstTextMs', 'durationMs'] as const
+type Milestone = typeof milestones[number]
 export interface TimingSnapshot {
   handshake?: TimingSummary
   failedHandshake?: TimingSummary
@@ -58,7 +60,7 @@ export class CodexTiming {
 
   success(group: TimingGroup, timing: AttemptTiming) {
     const sample: AttemptTiming = {}
-    for (const key of ['durationMs', 'firstOutputMs', 'firstTextMs'] as const) {
+    for (const key of milestones) {
       if (timing[key] !== undefined) sample[key] = timing[key]
     }
     append(this.samples[group], sample)
@@ -73,7 +75,7 @@ export class CodexTiming {
       if (!samples.length) continue
       const summary: Partial<Record<Milestone, TimingSummary>> = {}
       result.groups[group] = summary
-      for (const key of ['firstOutputMs', 'firstTextMs', 'durationMs'] as const) {
+      for (const key of milestones) {
         const values = samples.map(s => s[key]).filter(n => n !== undefined)
         if (values.length) summary[key] = summarize(values)
       }

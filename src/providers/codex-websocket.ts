@@ -12,6 +12,8 @@ import type { CodexAttempt, CodexMetrics, CodexSocketState, SocketFallback } fro
 import { withAbortSignal, type IdleWatchdog } from './common.js'
 
 const MAX_CONNECTIONS = 8
+// Item count is a scheduling hint only; never sample or skip prefix validation.
+const YIELD_PREFIX_ITEMS = 128
 const KEEP_ALIVE_MS = 60_000
 const RECOVERY_WINDOW_MS = 120_000
 const PROTECTION_MS = 5 * 60_000
@@ -105,7 +107,7 @@ function checkStatus(event: SocketEvent): void {
   }
 }
 
-interface FrameProgress { frames: number; closeCode?: number; transportError?: boolean; received?: Stamp }
+interface FrameProgress { frames: number; sending?: boolean; closeCode?: number; transportError?: boolean; received?: Stamp }
 
 /** Install all listeners before sending. Keep already queued events on a clean close. */
 async function* frames(socket: WebSocket, payload: string, signal: AbortSignal, pulse: () => void, discard: () => void,
@@ -142,6 +144,7 @@ async function* frames(socket: WebSocket, payload: string, signal: AbortSignal, 
   try {
     signal.throwIfAborted()
     try {
+      progress.sending = true
       socket.send(payload)
     } catch {
       signal.throwIfAborted()
@@ -176,6 +179,8 @@ export class CodexSockets {
   /** A send with uncertain outcome is never replayed. Only a subsequent call may use this hint. */
   private readonly recoveries = new Map<string, Recovery>()
   private readonly turns = new Map<AbortController, string | undefined>()
+  private readonly prefixQueue = new Set<() => void>()
+  private prefixTick: NodeJS.Immediate | undefined
   private disposed = false
 
   constructor(
@@ -202,6 +207,34 @@ export class CodexSockets {
       },
       stop: () => { this.turns.delete(controller) },
     }
+  }
+
+  // One leased continuation per event-loop turn, not one per response. A shared
+  // tick matters: separate setImmediate calls would all run in the same phase.
+  private schedulePrefix(): void {
+    if (this.prefixTick || !this.prefixQueue.size) return
+    this.prefixTick = setImmediate(() => {
+      this.prefixTick = undefined
+      this.prefixQueue.values().next().value?.()
+      this.schedulePrefix()
+    })
+  }
+
+  private waitForPrefix(signal: AbortSignal): Promise<void> {
+    return new Promise(resolve => {
+      const resume = () => {
+        signal.removeEventListener('abort', resume)
+        this.prefixQueue.delete(resume)
+        if (!this.prefixQueue.size && this.prefixTick) {
+          clearImmediate(this.prefixTick)
+          this.prefixTick = undefined
+        }
+        resolve()
+      }
+      this.prefixQueue.add(resume)
+      signal.addEventListener('abort', resume, { once: true })
+      this.schedulePrefix()
+    })
   }
 
   private drop(key: string, entry: Connection): void {
@@ -297,7 +330,8 @@ export class CodexSockets {
   /** Only a specific fallback reason permits sending the full request over SSE. Never fall
    * back after send unless the server explicitly rejected a stale prefix. */
   async *stream(url: string, account: string | undefined, headers: Record<string, string>,
-    body: CodexBody, watchdog: IdleWatchdog, checkInitialTimeout?: () => void): AsyncGenerator<StreamChunk, true | SocketFallback> {
+    body: CodexBody, watchdog: IdleWatchdog, checkInitialTimeout?: () => void,
+    onTerminal?: () => void): AsyncGenerator<StreamChunk, true | SocketFallback> {
     const dispatcher = await withAbortSignal(() => subscriptionDispatcher(url), watchdog.signal) ?? getGlobalDispatcher()
     watchdog.signal.throwIfAborted()
     if (this.disposed) throw new LlmError('Codex adapter disposed', 'ABORTED')
@@ -371,6 +405,7 @@ export class CodexSockets {
     }
     const lease = entry
     const { socket } = lease
+    const idleSince = lease.idle?.since
     clearTimeout(lease.idle?.timer)
     lease.idle = undefined
     const signal = AbortSignal.any([watchdog.signal, lease.invalidated.signal])
@@ -397,9 +432,22 @@ export class CodexSockets {
         return 'handshake'
       }
       const handshakeMs = handshake?.(true)
+      if (idleSince && this.turns.size > 1 && lease.previous && lease.previous.length >= YIELD_PREFIX_ITEMS
+        && body.input.length > lease.previous.length) {
+        // Keep the idle peer's discard handlers until frames() takes ownership.
+        // Stop/logout must never turn into an HTTP send. A lost or expired peer
+        // is a pre-send fallback, not a failed attempt or a breaker strike.
+        await this.waitForPrefix(signal)
+        watchdog.signal.throwIfAborted()
+        checkInitialTimeout?.()
+        if (signal.aborted || socket.readyState !== WebSocket.OPEN || age(idleSince, stamp()) >= KEEP_ALIVE_MS) {
+          return 'leaseLost'
+        }
+      }
       const { request, savedBytes, checked } = prepareContinuation(body, lease.previous)
       incremental = request !== body
-      const miss = !this.cached ? 'disabled' : lease.previous ? 'changed' : 'cold'
+      const miss = !this.cached ? 'disabled' : !lease.previous ? reused ? 'noPrefix' : 'cold'
+        : body.input.length <= lease.previous.length ? 'notLonger' : checked ? 'mismatch' : 'unknown'
       lease.previous = undefined
       const translator = new ResponsesStreamTranslator()
       let first = true
@@ -410,6 +458,7 @@ export class CodexSockets {
         { reused, ...incremental ? {} : { miss }, ...handshakeMs === undefined ? {} : { handshakeMs } })
       for await (const event of frames(socket, payload, signal, watchdog.pulse, discard, progress)) {
         signal.throwIfAborted()
+        if (first) attempt?.firstEvent()
         const id = event.response?.id ?? event.response_id
         if (id !== undefined) {
           if (typeof id !== 'string' || (responseId !== undefined && id !== responseId)) {
@@ -432,7 +481,10 @@ export class CodexSockets {
           attempt?.observe(chunk)
           if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta') output = true
           if (chunk.type === 'usage') attempt?.usage(chunk.usage)
-          if (chunk.type === 'finish') attempt?.end(chunk.reason.kind !== 'error' && chunk.reason.kind !== 'aborted')
+          if (chunk.type === 'finish') {
+            onTerminal?.()
+            attempt?.end(chunk.reason.kind !== 'error' && chunk.reason.kind !== 'aborted')
+          }
           if (chunk.type === 'finish' && chunk.reason.kind !== 'error') {
             if (hint?.mode === 'protect') this.metrics?.event('restored')
             this.recoveries.delete(key)
@@ -445,6 +497,13 @@ export class CodexSockets {
       }
       throw new LlmError('Incomplete Codex WebSocket response', 'STREAM_CLOSED')
     } catch (error) {
+      // Even zero frames do not prove that a submitted request was rejected.
+      // TIMEOUT is retryable by both the pool and the default host policy.
+      if (progress.sending && watchdog.timedOut()) {
+        this.metrics?.event('failure', { code: 'TIMEOUT', frames: progress.frames, partial: output })
+        throw new LlmError(`Codex WebSocket idle timeout after send (frames=${progress.frames}, `
+          + `${output ? 'partial output' : 'no output'}). Outcome unknown. Not replayed; check prior actions before retrying.`, 'STREAM_CLOSED')
+      }
       // A user stop, idle timeout or logout must not poison the next turn.
       if (error instanceof LlmError && error.code === 'STREAM_CLOSED' && !watchdog.signal.aborted && !this.disposed) {
         const { frames, closeCode, transportError } = progress

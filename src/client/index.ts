@@ -28,8 +28,10 @@ import { ImageGenerateToolview, createImageLoader } from './ImageGenerateToolvie
 import type { ImageGenerateToolviewInjected } from './ImageGenerateToolview.js'
 import { VideoGenerateToolview, createVideoLoader } from './VideoGenerateToolview.js'
 import type { VideoGenerateToolviewInjected } from './VideoGenerateToolview.js'
-import { SpeedSelect, createSpeedLoader, createSpeedSetter, fastDescriptionKey, speedNameKey } from './SpeedSelect.js'
-import type { ModelDirectoriesLike, SpeedSelectInjected } from './SpeedSelect.js'
+import { SpeedSelect, createSpeedLoader, createSpeedSetter, createSpeedSessions, fastDescriptionKey, speedNameKey } from './SpeedSelect.js'
+import type { ModelDirectoriesLike } from './SpeedSelect.js'
+import { ModelSpeedLabel, ModelSpeedRow, ModelSpeedPane, SPEED_PANE } from './ModelSpeed.js'
+import type { LabelOwner, RowOwner, PaneOwner } from './ModelSpeed.js'
 import { SubscriptionUsageBadge, createCurrentModelReader } from './SubscriptionUsageBadge.js'
 import { SubagentSubscriptionUsageBadge } from './SubagentSubscriptionUsageBadge.js'
 import type { SubscriptionUsageBadgeInjected } from './SubscriptionUsageBadge.js'
@@ -55,6 +57,9 @@ export type { SubscriptionsKey } from './locales.js'
 declare module '@deepseek-ai/dsh-client-ui-slots' {
   // DSH 0.2.2 exposes these optional sidebar/icon slots; older hosts simply never declare them.
   interface SlotMap {
+    'conversation.input.model.label': { kind: 'single'; scope: 'session'; inline: true; owner: LabelOwner }
+    'conversation.input.model.options': { kind: 'list'; scope: 'session'; owner: RowOwner }
+    'conversation.input.model.pane': { kind: 'keyed'; scope: 'session'; owner: PaneOwner }
     'settings.section.icon': { kind: 'list'; scope: 'root'; inline: true; owner: { size: number; active: boolean } }
     'sidebar.panellist': { kind: 'list'; scope: 'root'; owner: { size: number; active: boolean } }
     'main': { kind: 'keyed'; scope: 'root' }
@@ -205,23 +210,32 @@ export function apply(ctx: ClientContext): void {
     inject: videoToolviewInjected,
   }, VideoGenerateToolview))
 
-  // The composer Speed toggle (Codex fast tier, Claude fast mode) sits in the right tool row,
-  // just left of the model selector; the framework synthesizes its `t` seat
-  // from `locale: NS`, and the inject face binds each session's RPC calls.
-  // The current-model read rides ui-model-selection's `modelDirectories`
-  // service, resolved lazily so registration order never matters.
+  // Resolve lazily so model-selection and subscriptions can mount in either order.
   const models = (): ModelDirectoriesLike | undefined =>
     ctx.get('modelDirectories') as ModelDirectoriesLike | undefined
+  const speeds = createSpeedSessions(connection, models)
+  const speedFor = (id: string) => ({ speed: speeds.forSession(id) })
   ctx.slots.inject('conversation.input.right', () => ctx.slots.register({
     name: 'conversation.input.right',
     id: 'codex-speed',
     order: 0,
     locale: NS,
-    inject: (sessionId: string): SpeedSelectInjected => ({
-      loadSpeed: createSpeedLoader(connection, models, sessionId),
-      setSpeed: createSpeedSetter(connection, sessionId, models),
-    }),
+    inject: speedFor,
   }, SpeedSelect))
+  // Hide the standalone Codex toggle only when the complete menu is available.
+  ctx.slots.inject('conversation.input.model.options', () =>
+    ctx.slots.inject('conversation.input.model.pane', function* () {
+      yield ctx.slots.register({ name: 'conversation.input.model.pane', key: SPEED_PANE,
+        locale: NS, inject: speedFor }, ModelSpeedPane)
+      yield ctx.slots.register({ name: 'conversation.input.model.options', id: SPEED_PANE,
+        order: -10, locale: NS, inject: speedFor }, ModelSpeedRow)
+      yield ctx.slots.inject('conversation.input.model.label', () => ctx.slots.register({
+        name: 'conversation.input.model.label', priority: 10, locale: NS,
+        inject: (id: string) => ({ ...speedFor(id), resolveBadge: (text: Parameters<typeof ctx.locale.resolveText>[0]) => ctx.locale.resolveText(text) }),
+      }, ModelSpeedLabel))
+      speeds.setMenu(true)
+      yield () => speeds.setMenu(false)
+    }))
 
   // The subscription usage badge renders a stats pill in the composer's dock
   // (conversation.composer.dock) — collapsed, the current model's provider
@@ -283,6 +297,7 @@ export function apply(ctx: ClientContext): void {
           if ((id === 'ultrafast' && !model) || !await createSpeedSetter(connection, session.sessionId, models)(id, model)) {
             throw new Error(t('commandFastUnavailable'))
           }
+          speeds.refresh(session.sessionId)
         },
       },
     }), 'dsh-plugin-subscriptions: /fast contribution')

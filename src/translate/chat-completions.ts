@@ -16,7 +16,7 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import { parseSse } from './sse.js'
 import { describeCall, sameModel, toolMessageCallId, type ReplayTarget } from './history.js'
-import { withToolResultImages } from './resolved.js'
+import { translatedImageLabel, withToolResultImages } from './resolved.js'
 import type { ResolvedToolResultBlock, TranslatableMessage } from './resolved.js'
 
 /** Flatten a tool result's content to plain text for a `tool` message. */
@@ -81,7 +81,9 @@ export function toChatMessages(
           case 'text':
           case 'tool-call': {
             const text = block.type === 'text' ? block.text : describeCall(block)
-            if (parts.length > 0) parts.push({ type: 'text', text })
+            const label = translatedImageLabel(block, 'text')
+            if (label) parts.push(label)
+            else if (parts.length > 0) parts.push({ type: 'text', text })
             else texts.push(text)
             break
           }

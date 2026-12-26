@@ -23,7 +23,7 @@ import type {
 } from '@deepseek-ai/dsh-llm'
 import { parseSse } from './sse.js'
 import { describeCall, toolMessageCallId } from './history.js'
-import { withToolResultImages } from './resolved.js'
+import { translatedImageLabel, withToolResultImages } from './resolved.js'
 import type { ResolvedToolResultBlock, TranslatableMessage } from './resolved.js'
 
 /** Assembled `instructions` + `input` pair for one Responses request. */
@@ -118,7 +118,8 @@ export function toResponsesInput(
     for (const block of message.content) {
       switch (block.type) {
         case 'text':
-          content.push({ type: role === 'assistant' ? 'output_text' : 'input_text', text: block.text })
+          content.push(translatedImageLabel(block, 'input_text')
+            ?? { type: role === 'assistant' ? 'output_text' : 'input_text', text: block.text })
           break
         case 'tool-call': {
           if (role !== 'assistant') {

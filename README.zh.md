@@ -36,9 +36,9 @@
 
 ![推理等级选择器](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/model-effort.png)
 
-目录声明了 fast tier 的 Codex 模型会在输入框工具行提供**速度**开关（标准 / 快速，`service_tier: priority`）和 `/fast` 斜杠命令。Claude Opus 5.5、Fable 5.2、Mythos 5.2 与 Opus 5 也提供同一开关，对应 Claude 快速模式（`speed: "fast"`），从 usage credits 扣费。选择按底层模型跨切换和重启记住；Codex 子代理遵循 **编辑模型列表** 中各自模型的**子代理默认速度**（Claude 子代理默认保持标准速度），除非在该子会话内显式覆盖：
+支持加速的 Codex 模型可通过**输入框底部的模型名称 → 速度**或 `/fast` 切换档位。底栏模型名前的空心、实心、双闪电分别表示标准、快速、极速。展开菜单后，当前档位只在**速度**行显示。可选档位取决于模型和账号；极速用量更高，仅当前会话生效。
 
-![速度开关及其标准/快速菜单](https://raw.githubusercontent.com/V1ki/dsh-plugin-subscriptions/main/docs/images/speed-toggle.png)
+不支持模型菜单扩展的旧版宿主仍使用独立速度按钮。Claude Opus 5.5、Fable 5.2、Mythos 5.2 与 Opus 5 保留独立按钮和 `/fast`（`speed: "fast"`，从 usage credits 扣费）。Codex 子代理遵循**编辑模型列表**中的**子代理默认速度**，Claude 子代理默认保持标准速度，除非在子会话内显式覆盖。
 
 输入框下方的统计行会显示当前订阅模型对应服务商的紧凑**订阅用量**胶囊（切换至非订阅模型时自动隐藏）。点击可展开查看所有已登录服务商及账号（默认账号带星标）、重置时间、数据过期状态与 Codex credits 余额。**设置 → 订阅** 中的**状态栏额度显示**（仅显示当前订阅 / 不显示）、**额度百分比**（已用 / 剩余）与 **左侧边栏入口**（显示 / 不显示）均保存在浏览器本地并在同源标签页间同步，与设置页共享连接内内存缓存而不额外增加上游轮询；关闭侧边栏入口只隐藏那一行，页面与设置分区照常保留，可用同一张卡片里的 **打开用量看板** 回到看板 —— 缓存与刷新机制详见 [用量追踪与看板](docs/usage-tracking.zh.md)。
 
@@ -171,7 +171,7 @@ dsh plugin --profile web update --latest dsh-plugin-subscriptions
 
 - **订阅与模型显示名** —— 在**管理**顶部修改订阅显示名，在**编辑模型列表**中修改模型显示名（单行，最多 80 字符，存于 `provider-settings.json`）。订阅显示名同步用作原生模型选择器的服务商分组标题；留空或点击**恢复默认**后保存即可还原，不影响 provider/模型 ID 与路由。
 - **编辑模型列表** —— 筛选可见模型（默认自动展示全部发现模型，手动保存后转为显式列表，隐藏模型仍可供已有会话使用）、配置默认推理档（**跟随服务商**或按池交集指定）、设置 Codex 上下文 token 预算或 Grok `context_windows` 档位（仅调整 DSH 本地压缩预算）、设置 Codex **子代理默认速度**、开关服务商工具（Codex `web_search` 与图片生成；Grok 图片生成、视频生成与 X 搜索），或点击**刷新**立即拉取最新目录。所有修改共用一组**保存更改 / 取消**按钮。
-- **记住 Codex 对话速度** —— 输入框**速度**开关与 `/fast` 按底层模型跨切换与重启记住上次成功选择（`model-speeds.json`），独立于子代理默认速度。
+- **记住 Codex 对话速度** —— **速度**菜单与 `/fast` 按底层模型跨切换与重启记住标准或快速选择（`model-speeds.json`），独立于子代理默认速度。极速不会保存为默认值。
 - **Google AI Ultra 推理等级**由所选 Gemini 模型决定，每个模型有自己的默认等级。
 
 ### 额度徽标与用量看板

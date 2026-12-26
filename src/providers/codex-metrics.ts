@@ -10,20 +10,20 @@ export interface CodexSocketState {
 }
 
 type AttemptKind = 'sse' | 'websocket' | 'compact'
-export type SocketFallback = 'protected' | 'bypass' | 'busy' | 'handshake' | 'stale'
+export type SocketFallback = 'protected' | 'bypass' | 'busy' | 'handshake' | 'stale' | 'leaseLost'
 export type SseReason = SocketFallback | 'configured' | 'noSession' | 'auxiliary' | 'summary' | 'unknown'
 export type PlainReason = 'disabled' | 'small' | 'unavailable' | 'noGain' | 'compressionError' | 'rejected' | 'refresh' | 'unknown'
 interface AttemptDetails {
   handshakeMs?: number
   reused?: boolean
-  miss?: 'cold' | 'changed' | 'disabled'
+  miss?: 'cold' | 'changed' | 'disabled' | 'notLonger' | 'noPrefix' | 'mismatch' | 'unknown'
   zstd?: boolean
   sseReason?: SseReason
   plainReason?: PlainReason
 }
 
 export type CodexEventKind = 'handshake' | 'busy' | 'stale' | 'bypass' | 'protected' | 'protect' | 'restored' | 'closed'
-  | 'zstdRejected' | 'compactFallback' | 'refresh' | 'failure'
+  | 'zstdRejected' | 'compactFallback' | 'refresh' | 'failure' | 'cancelled' | 'accountSwitch'
 export interface CodexEvent {
   kind: CodexEventKind
   at: number
@@ -60,6 +60,8 @@ export interface CodexDiagnostics extends CodexSocketState {
   compactEnabled: boolean
   last?: AttemptDetails & AttemptTiming & { at: number; kind: AttemptKind; incremental: boolean; outcome: 'pending' | 'success' | 'failed' }
   timing?: TimingSnapshot
+  incidents?: Record<'cancelled' | 'accountSwitch' | 'idleTimeout' | 'gateway' | 'limit' | 'transport' | 'interrupted' | 'other', number>
+  misses?: Record<NonNullable<AttemptDetails['miss']>, number>
   compaction?: CompactStats
   reused: number
   incrementalSuccess: number
@@ -96,6 +98,7 @@ export interface CodexMetricsSnapshot {
 }
 
 export interface CodexAttempt {
+  firstEvent(): void
   observe(chunk: StreamChunk): void
   usage(value: TokenUsage): void
   end(success: boolean): void
@@ -130,6 +133,8 @@ export class CodexMetrics {
   startHandshake() { return this.timing.startHandshake() }
 
   private readonly events: CodexEvent[] = []
+  private readonly incidents = { cancelled: 0, accountSwitch: 0, idleTimeout: 0, gateway: 0, limit: 0, transport: 0, interrupted: 0, other: 0 }
+  private readonly misses = { cold: 0, changed: 0, disabled: 0, notLonger: 0, noPrefix: 0, mismatch: 0, unknown: 0 }
   // Lifetime event counts are independent of the short UI history and retry counts.
   private readonly recovery = {
     closed: 0, handshake: 0, stale: 0, busy: 0, bypass: 0, protected: 0, protect: 0, restored: 0,
@@ -143,7 +148,7 @@ export class CodexMetrics {
   }
   private last: CodexDiagnostics['last']
   private readonly sseReasons: Record<SseReason, number> = {
-    configured: 0, noSession: 0, auxiliary: 0, summary: 0, protected: 0, bypass: 0, busy: 0, handshake: 0, stale: 0, unknown: 0,
+    configured: 0, noSession: 0, auxiliary: 0, summary: 0, protected: 0, bypass: 0, busy: 0, handshake: 0, stale: 0, leaseLost: 0, unknown: 0,
   }
   private readonly plainReasons: Record<PlainReason, number> = {
     disabled: 0, small: 0, unavailable: 0, noGain: 0, compressionError: 0, rejected: 0, refresh: 0, unknown: 0,
@@ -168,6 +173,7 @@ export class CodexMetrics {
     return {
       configured, zstdEnabled, compactEnabled, ...sockets, ...this.wire,
       timing: this.timing.snapshot(),
+      incidents: { ...this.incidents }, misses: { ...this.misses },
       compaction: { ...this.compaction, reasons: { ...this.compaction.reasons } },
       sseReasons: { ...this.sseReasons }, plainReasons: { ...this.plainReasons },
       ...this.last ? { last: { ...this.last } } : {},
@@ -191,6 +197,14 @@ export class CodexMetrics {
     }
     if (status !== undefined && count(status) && status >= 400 && status < 600) record.status = status
     if (typeof code === 'string') record.code = safeCodes.has(code) ? code : 'OTHER'
+    if (kind === 'cancelled' || kind === 'accountSwitch') this.incidents[kind]++
+    if (kind === 'failure') {
+      const category = record.code === 'RATE_LIMIT' || record.code === 'QUOTA' ? 'limit'
+        : record.code === 'SERVER' || (record.status !== undefined && record.code === 'TIMEOUT') ? 'gateway'
+        : record.code === 'TIMEOUT' ? 'idleTimeout' : record.code === 'TRANSPORT' ? 'transport'
+        : record.code === 'STREAM_CLOSED' ? 'interrupted' : 'other'
+      this.incidents[category]++
+    }
     if (kind === 'zstdRejected') this.wire.zstdRejected++
     if (Object.hasOwn(this.recovery, kind)) this.recovery[kind as keyof typeof this.recovery]++
     this.events.unshift(record)
@@ -240,7 +254,7 @@ export class CodexMetrics {
       if (!last.reused && details?.handshakeMs !== undefined && count(details.handshakeMs)) last.handshakeMs = details.handshakeMs
       if (last.reused) wire.reused++
       if (incremental) wire.incrementalSavedBytes += baseline - sent
-      else if (details?.miss) last.miss = details.miss
+      else last.miss = recordReason(this.misses, details?.miss)
     } else if (kind === 'sse') {
       last.sseReason = recordReason(this.sseReasons, details?.sseReason)
       if (details?.zstd) {
@@ -260,6 +274,9 @@ export class CodexMetrics {
     let ended = false
     let reported = false
     return {
+      firstEvent() {
+        if (!ended && kind !== 'compact') last.firstEventMs ??= elapsed()
+      },
       observe(chunk) {
         if (ended || last.firstTextMs !== undefined || kind === 'compact') return
         if (chunk.type === 'text-delta' && chunk.text) {

@@ -21,7 +21,7 @@
  * show only the default account's shared windows. Details and freshness
  * remain available in the dialog in either mode.
  */
-import { creditBalanceText, GoogleModelUsage, quotaIsStale, quotaPercent, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
+import { creditBalanceText, GoogleModelUsage, quotaIsStale, quotaPercent, quotaRefreshErrorText, quotaText, quotaUnavailableText, UsageFreshness, useQuotaClock } from './quota-display.js'
 import { failUsage, markUsageRefreshFailed, readUsageCache, subscribeUsage } from './usage-cache.js'
 import { usageWindowLabel } from './usage-format.js'
 import { matchesWindow, WINDOW_LENGTH_MS } from '../usage/window-length.js'
@@ -764,12 +764,14 @@ export function SubscriptionUsageBadge({
   const compactTitle = compact ? `${title}: ${collapsed[0]!.name} · ${translate('quotaDefaultAccount')} · ${compactSummary}` : undefined
   const refreshState: UsageRefreshState = refreshing ? 'refreshing' : refreshFailure === undefined ? 'idle'
     : refreshFailure.kind === 'delayed' ? 'delayed' : 'error'
-  const refreshErrorText = refreshFailure === undefined ? undefined
-    : refreshFailure.kind === 'message' ? refreshFailure.message : translate('usageBadgeLatestQuotaUnavailable')
+  const partial = refreshState === 'error' && expanded.some(display => display.accounts.some(account =>
+    !account.loadFailed && account.usage?.supported && !account.usage.refreshFailed && account.windows.length > 0))
   const refreshNote = refreshState === 'refreshing'
     ? translate('usageBadgeRefreshing')
     : refreshState === 'delayed' ? translate('quotaDelayed')
-    : refreshState === 'error' ? translate('usageBadgeRefreshFailed', { message: refreshErrorText }) : undefined
+    : refreshState === 'error' ? quotaRefreshErrorText(
+      refreshFailure?.kind === 'message' ? refreshFailure.message : translate('usageBadgeLatestQuotaUnavailable'), partial, translate,
+    ) : undefined
   const PillIcon = refreshState === 'refreshing' ? RefreshingIcon : refreshState === 'error' ? RefreshFailedIcon : UsageBadgeIcon
 
   // Every click (opening or closing) asks for fresh quota; the shared RPC gate

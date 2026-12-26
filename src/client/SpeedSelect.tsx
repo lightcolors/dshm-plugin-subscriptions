@@ -1,13 +1,13 @@
 /**
- * Speed toggle: one small control in the composer's right tool row
- * (`conversation.input.right`). The host advertises Fast and Ultrafast
+ * Codex uses the model menu, Claude keeps its composer toggle.
+ * The host advertises Fast and Ultrafast
  * independently. Claude supports Fast only. Hide when neither is available.
  *
  * Every color resolves through a `--dsw-alias-*` design token and every
  * user-visible string goes through the locale `t` of the
  * 'settings.subscriptions' namespace, same as the settings section.
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { CSSProperties } from 'react'
 import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-api-remotes/client'
@@ -53,6 +53,10 @@ export interface SpeedSelectState {
 export interface ModelDirectoriesLike {
   /** Resolve one session's shared model directory (throws for unknown sessions). */
   directoryFor(sessionId: string): {
+    store?: {
+      subscribe(fn: () => void): () => void
+      getSnapshot(): { current: { provider: string; model: string } | null }
+    }
     /** Load the directory; `current` is the session's effective model selection. */
     load(): Promise<{ current: { provider: string; model: string } | null }>
   }
@@ -63,7 +67,7 @@ export interface SpeedSelectInjected {
   /** Load the session's speed state; `visible` false keeps the control hidden. */
   loadSpeed: () => Promise<SpeedSelectState>
   /** Set the session's speed tier; resolves false when the write failed. */
-  setSpeed: (tier: SpeedTier, displayedModel?: string) => Promise<boolean>
+  setSpeed: (tier: SpeedTier, displayedModel?: string, displayedProvider?: string) => Promise<boolean>
 }
 
 /**
@@ -72,7 +76,7 @@ export interface SpeedSelectInjected {
  * face), the injected callbacks, and the locale seat.
  */
 export type SpeedSelectProps = PropsRuntime<'conversation.input.right'>
-  & Partial<SpeedSelectInjected>
+  & { speed: SpeedSession }
   & Partial<PropsLocale<'settings.subscriptions'>>
 
 /**
@@ -120,12 +124,13 @@ export function createSpeedSetter(
   sessionId: string,
   models?: () => ModelDirectoriesLike | undefined,
 ): SpeedSelectInjected['setSpeed'] {
-  return async (tier, displayedModel) => {
+  return async (tier, displayedModel, displayedProvider) => {
     try {
       const directories = models?.()
       const current = directories === undefined ? null : (await directories.directoryFor(sessionId).load()).current
       if (models !== undefined && !hasSpeed(current?.provider)) return false
       if (displayedModel !== undefined && current?.model !== displayedModel) return false
+      if (displayedProvider !== undefined && current?.provider !== displayedProvider) return false
       if (tier === 'ultrafast' && current?.provider !== 'codex') return false
       await callSubscriptionsAuth(connection.rpc, 'setSpeed', {
         sessionId, tier, ...(hasSpeed(current?.provider) ? { model: current!.model } : {}),
@@ -151,9 +156,9 @@ export function fastDescriptionKey(tier: SpeedTier, provider: string | undefined
   return provider === 'claude' ? 'speedFastDescriptionClaude' : 'speedFastDescription'
 }
 
-/** The icon is decorative; the trigger keeps its full localized accessible name. */
-export function SpeedLabel({ tier, tierName }: { tier: SpeedTier; tierName: string }) {
-  return <>
+/** The trigger and menu share the same decorative, theme-aware glyph. */
+export function SpeedIcon({ tier }: { tier: SpeedTier }) {
+  return (
     <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 20 20"
       style={{ color: 'var(--dsw-alias-state-business-primary, currentColor)' }}
       stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" strokeLinecap="round"
@@ -162,65 +167,137 @@ export function SpeedLabel({ tier, tierName }: { tier: SpeedTier; tierName: stri
       <path transform={tier === 'ultrafast' ? 'translate(-2 0)' : undefined}
         d="M11.6 2.2 3.6 12.4h5.9l-1.2 5.4 8.1-10.2h-6L11.6 2.2Z" />
     </svg>
+  )
+}
+
+export function SpeedLabel({ tier, tierName }: { tier: SpeedTier; tierName: string }) {
+  return <>
+    <SpeedIcon tier={tier} />
     {/* HarmonyOS centers the Han ink slightly above the line box. Move only
         the glyphs, keeping the SVG, line height and button hit area fixed. */}
     <span style={/\p{Script=Han}/u.test(tierName) ? { position: 'relative', top: 1 } : undefined}>{tierName}</span>
   </>
 }
 
-/** How often the control re-reads the host state (model switches arrive only by asking). */
-const POLL_INTERVAL_MS = 3000
+export function SpeedMenuItem({ tier, name, description, checked, busy, onChoose, autoFocus, saving }: {
+  tier: SpeedTier
+  name: string
+  description: string
+  checked: boolean
+  busy: boolean
+  autoFocus?: boolean
+  saving?: boolean
+  onChoose: (tier: SpeedTier) => void
+}) {
+  return (
+    <button type="button" role="menuitemradio" aria-checked={checked} style={styles.item}
+      autoFocus={autoFocus} disabled={busy} aria-disabled={saving || undefined} onClick={() => { if (!saving) onChoose(tier) }}>
+      <span style={styles.itemIcon}><SpeedIcon tier={tier} /></span>
+      <span style={styles.itemText}>
+        <span style={styles.itemName}>{name}</span>
+        <span style={styles.itemDescription}>{description}</span>
+      </span>
+      <span aria-hidden="true" style={styles.itemCheck}>{checked ? '✓' : ''}</span>
+    </button>
+  )
+}
 
-/**
- * The composer Speed control: a lightning bolt and the current tier
- * that opens a menu (available speeds with descriptions, check mark on
- * the current tier). The host pushes nothing on a model switch, so the
- * control re-reads on a slow poll with a single-flight guard; a failed read
- * keeps the last known state, so a transient RPC failure can never lock the
- * toggle away (the earlier mount-only load had no recovery path).
- */
-export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
-  const translate = t ?? fallbackTranslate
-  const [state, setState] = useState<SpeedSelectState | null>(null)
-  const [open, setOpen] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const rootRef = useRef<HTMLDivElement | null>(null)
-  // The inject face may be re-evaluated (new callback identities) on re-render;
-  // the poll effect mounts once and reads through this ref, so identity churn
-  // neither resets the interval nor multiplies in-flight loads.
-  const loadRef = useRef(loadSpeed)
-  loadRef.current = loadSpeed
-
-  const generation = useRef(0)
-  const mounted = useRef(false)
-  const refresh = async (): Promise<void> => {
-    if (!mounted.current) return
-    const id = ++generation.current
-    try {
-      const loaded = await loadRef.current?.()
-      if (loaded && id === generation.current) setState(loaded)
-    } catch { /* preserve the last confirmed state; a later poll can retry */ }
+/** Share one confirmed snapshot and one poll across the trigger, row and pane. */
+export function createSpeedSessions(connection: ConnectionHandle, models: () => ModelDirectoriesLike | undefined) {
+  const sessions = new Map<string, ReturnType<typeof create>>()
+  let menu = false
+  function create(id: string) {
+    const load = createSpeedLoader(connection, models, id)
+    const save = createSpeedSetter(connection, id, models)
+    const listeners = new Set<() => void>()
+    let snapshot = { state: null as SpeedSelectState | null, busy: false, menu }
+    let timer: ReturnType<typeof setInterval> | undefined
+    let unsubscribe: (() => void) | undefined
+    let generation = 0
+    let reading = false
+    function publish(next: typeof snapshot) {
+      snapshot = next
+      listeners.forEach(fn => fn())
+    }
+    async function refresh() {
+      if (!listeners.size || snapshot.busy) return
+      const request = ++generation
+      reading = true
+      try {
+        const state = await load()
+        if (request === generation) publish({ state, busy: false, menu })
+      } catch { /* Keep the last confirmed value until the next poll. */ }
+      finally { if (request === generation) reading = false }
+    }
+    function subscribe(fn: () => void) {
+      listeners.add(fn)
+      if (listeners.size === 1) {
+        try {
+          const store = models()?.directoryFor(id).store
+          let current = store?.getSnapshot().current
+          unsubscribe = store?.subscribe(() => {
+            const next = store.getSnapshot().current
+            if (current?.provider === next?.provider && current?.model === next?.model) return
+            current = next
+            publish({ ...snapshot, state: null })
+            void refresh()
+          })
+        } catch { /* Older shells can still read the selection by polling. */ }
+        void refresh()
+        timer = setInterval(() => { if (!reading) void refresh() }, 3000)
+      }
+      return () => {
+        listeners.delete(fn)
+        if (listeners.size) return
+        clearInterval(timer)
+        unsubscribe?.()
+        ++generation
+        // A React strict-mode remount can subscribe again in the same turn.
+        queueMicrotask(() => { if (!listeners.size && sessions.get(id) === session) sessions.delete(id) })
+      }
+    }
+    async function choose(tier: SpeedTier, displayed: SpeedSelectState) {
+      const { state, busy } = snapshot
+      if (busy || !state?.visible || state.model !== displayed.model || state.provider !== displayed.provider
+        || !state.tiers?.includes(tier)) return false
+      if (tier === state.tier) return true
+      ++generation
+      publish({ ...snapshot, busy: true })
+      const ok = await save(tier, state.model, state.provider)
+      publish({ ...snapshot, busy: false, state: ok && snapshot.state === state ? { ...state, tier } : snapshot.state })
+      void refresh()
+      return ok
+    }
+    const session = { subscribe, getSnapshot: () => snapshot, choose, refresh,
+      menuChanged: () => publish({ ...snapshot, menu }) }
+    return session
   }
-  useEffect(() => {
-    if (loadRef.current === undefined) return
-    mounted.current = true
-    let cancelled = false
-    let inflight = false
-    const reload = (): void => {
-      const load = loadRef.current
-      if (load === undefined || inflight || cancelled) return
-      inflight = true
-      void refresh().finally(() => { inflight = false })
-    }
-    reload()
-    const timer = setInterval(reload, POLL_INTERVAL_MS)
-    return () => {
-      mounted.current = false
-      ++generation.current
-      cancelled = true
-      clearInterval(timer)
-    }
-  }, [])
+  return {
+    forSession(id: string) {
+      let speed = sessions.get(id)
+      if (!speed) sessions.set(id, speed = create(id))
+      return speed
+    },
+    refresh(id: string) { void sessions.get(id)?.refresh() },
+    setMenu(enabled: boolean) {
+      menu = enabled
+      sessions.forEach(session => session.menuChanged())
+    },
+  }
+}
+
+export type SpeedSession = ReturnType<ReturnType<typeof createSpeedSessions>['forSession']>
+export function useSpeed(speed: SpeedSession) {
+  return useSyncExternalStore(speed.subscribe, speed.getSnapshot, speed.getSnapshot)
+}
+
+/** Claude and hosts without model menu slots retain the standalone button. */
+export function SpeedSelect({ speed, t }: SpeedSelectProps) {
+  const translate = t ?? fallbackTranslate
+  const { state, busy, menu } = useSpeed(speed)
+  const [open, setOpen] = useState(false)
+  const rootRef = useRef<HTMLDivElement | null>(null)
+  useEffect(() => { setOpen(false) }, [speed, state?.provider, state?.model, menu])
 
   useEffect(() => {
     if (!open) return
@@ -231,7 +308,7 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
     return () => { document.removeEventListener('mousedown', closeOutside) }
   }, [open])
 
-  if (loadSpeed === undefined || setSpeed === undefined || state === null || !state.visible) {
+  if (!state?.visible || (menu && state.provider === 'codex')) {
     return null
   }
 
@@ -241,18 +318,12 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
       setOpen(false)
       return
     }
-    setBusy(true)
-    void setSpeed(tier, state.model).then((ok) => {
-      if (!mounted.current) return
-      setBusy(false)
-      if (ok) setOpen(false)
-      void refresh() // Read the currently selected model, even when the save concerned another.
-    }, () => { if (mounted.current) { setBusy(false); void refresh() } })
+    void speed.choose(tier, state).then(ok => { if (ok) setOpen(false) })
   }
 
   const show = (): void => {
     setOpen(true)
-    void refresh()
+    void speed.refresh()
   }
 
   const tierName = (tier: SpeedTier): string => translate(speedNameKey[tier])
@@ -277,21 +348,8 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
       {open && (
         <div style={styles.menu} role="menu" aria-label={translate('speed')}>
           {state.tiers?.map(tier => (
-            <button
-              key={tier}
-              type="button"
-              role="menuitemradio"
-              aria-checked={tier === state.tier}
-              style={styles.item}
-              disabled={busy}
-              onClick={() => { choose(tier) }}
-            >
-              <span style={styles.itemText}>
-                <span style={styles.itemName}>{tierName(tier)}</span>
-                <span style={styles.itemDescription}>{tierDescription(tier)}</span>
-              </span>
-              <span aria-hidden="true" style={styles.itemCheck}>{tier === state.tier ? '✓' : ''}</span>
-            </button>
+            <SpeedMenuItem key={tier} tier={tier} name={tierName(tier)} description={tierDescription(tier)}
+              checked={tier === state.tier} busy={busy} onChoose={choose} />
           ))}
         </div>
       )}
@@ -330,15 +388,17 @@ const styles: Record<string, CSSProperties> = {
     boxShadow: 'var(--dsw-elevation-prominent)', borderRadius: 'var(--dsw-radius-lg, 16px)', display: 'flex', flexDirection: 'column', gap: 2,
   },
   item: {
-    display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, width: '100%',
+    display: 'grid', gridTemplateColumns: '16px minmax(0, 1fr) 14px', alignItems: 'center', gap: 6, width: '100%',
     border: 'none', borderRadius: 'var(--dsw-radius-sm, 8px)', background: 'var(--dsh-subscription-speed-hover, transparent)',
     padding: '6px 8px', cursor: 'pointer', font: 'inherit', textAlign: 'left',
   },
+  // Anchor the bolt to the title line even when the description wraps.
+  itemIcon: { display: 'flex', alignSelf: 'start', alignItems: 'center', height: 18 },
   itemCheck: {
-    width: 14, flexShrink: 0, fontSize: 12, lineHeight: '18px',
+    fontSize: 12, lineHeight: '18px',
     color: 'var(--dsw-alias-label-primary)',
   },
-  itemText: { display: 'flex', flexDirection: 'column' },
+  itemText: { display: 'flex', flexDirection: 'column', overflowWrap: 'anywhere' },
   itemName: { fontSize: 12, lineHeight: '18px', color: 'var(--dsw-alias-label-primary)' },
   itemDescription: { fontSize: 11, lineHeight: '16px', color: 'var(--dsw-alias-label-tertiary)' },
 }

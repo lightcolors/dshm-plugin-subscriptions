@@ -70,13 +70,18 @@ const eventNames: Record<CodexEventKind, SubscriptionsKey> = {
   handshake: 'codexStatsHandshake', busy: 'codexStatsBusy', stale: 'codexStatsStaleId', bypass: 'codexStatsOnce',
   protected: 'codexStatsDuring', protect: 'codexStatsProtect', restored: 'codexStatsRestored', closed: 'codexStatsClosed',
   zstdRejected: 'codexStatsZstdRejected', compactFallback: 'codexStatsCompactFallback', refresh: 'codexStatsRefreshing',
-  failure: 'codexStatsRequestFailed',
+  failure: 'codexStatsRequestFailed', cancelled: 'codexStatsCancelled', accountSwitch: 'codexStatsAccountSwitch',
+}
+
+const missLabels: Record<keyof NonNullable<CodexDiagnostics['misses']>, SubscriptionsKey> = {
+  cold: 'codexStatsCold', disabled: 'codexStatsDisabled', changed: 'codexStatsChanged', unknown: 'codexStatsOther',
+  notLonger: 'codexStatsNotLonger', noPrefix: 'codexStatsNoPrefix', mismatch: 'codexStatsMismatch',
 }
 
 const sseLabels: Record<SseReason, SubscriptionsKey> = {
   configured: 'codexStatsDirect', auxiliary: 'codexStatsAuxiliary', summary: 'codexStatsSummary', noSession: 'codexStatsNoSession',
   protected: eventNames.protected, bypass: eventNames.bypass, busy: eventNames.busy, handshake: eventNames.handshake,
-  stale: eventNames.stale, unknown: 'codexStatsOther',
+  stale: eventNames.stale, leaseLost: 'codexStatsLeaseLost', unknown: 'codexStatsOther',
 }
 const plainLabels: Record<PlainReason, SubscriptionsKey> = {
   disabled: 'codexStatsZstdOff', small: 'codexStatsSmall', unavailable: 'codexStatsNoEncoder', noGain: 'codexStatsNoGain',
@@ -93,7 +98,15 @@ function reasonRows<T extends string>(labels: Record<T, SubscriptionsKey>, count
 
 function eventText(event: CodexEvent, t: Props['t']) {
   // Only display the structured fields, never render a raw payload or an error message.
-  const parts = [t(eventNames[event.kind])]
+  let label = eventNames[event.kind]
+  if (event.kind === 'failure') {
+    if (event.code === 'RATE_LIMIT' || event.code === 'QUOTA') label = 'codexStatsLimit'
+    else if (event.code === 'TIMEOUT' && event.status === undefined) label = 'codexStatsIdleTimeout'
+    else if (event.code === 'TIMEOUT' || event.code === 'SERVER') label = 'codexStatsGateway'
+    else if (event.code === 'TRANSPORT') label = 'codexStatsTransportError'
+    else if (event.code === 'STREAM_CLOSED') label = 'codexStatsInterrupted'
+  }
+  const parts = [t(label)]
   if (event.status !== undefined) parts.push(`HTTP ${event.status}`)
   if (event.code) parts.push(event.code)
   if (event.closeCode !== undefined) parts.push(t('codexStatsCloseCode', { code: event.closeCode }))
@@ -101,6 +114,7 @@ function eventText(event: CodexEvent, t: Props['t']) {
   if (event.incremental !== undefined) parts.push(t(event.incremental ? 'codexStatsDelta' : 'codexStatsFull'))
   if (event.reused !== undefined) parts.push(t(event.reused ? 'codexStatsReused' : 'codexStatsFresh'))
   if (event.partial !== undefined) parts.push(t(event.partial ? 'codexStatsPartial' : 'codexStatsNoOutput'))
+  if (event.kind === 'failure' && event.partial !== undefined) parts.push(t('codexStatsCheckActions'))
   if (event.protectionSeconds !== undefined) parts.push(t('codexStatsProtectionDuration', { seconds: event.protectionSeconds }))
   return parts.join(' · ')
 }
@@ -124,6 +138,7 @@ function TimingBreakdown({ timing, t }: { timing: TimingSnapshot; t: Props['t'] 
   const groups = (Object.keys(timingGroups) as TimingGroup[]).map(group => {
     const rows: Rows = []
     const data = timing.groups[group]
+    timingRow(rows, 'codexTimingEvent', data?.firstEventMs)
     timingRow(rows, 'codexTimingOutput', data?.firstOutputMs)
     timingRow(rows, 'codexTimingText', data?.firstTextMs)
     timingRow(rows, 'codexTimingDuration', data?.durationMs)
@@ -152,12 +167,13 @@ function TransportSnapshot({ data, t }: { data: CodexDiagnostics; t: Props['t'] 
         last.reused === undefined ? '' : t(last.reused ? 'codexStatsReused' : 'codexStatsFresh')].filter(Boolean).join(' · ')
     rows.push(['codexStatsLast', actual], ['codexStatsStarted', formatInstant(last.at)],
       ['codexStatsOutcome', t(last.outcome === 'pending' ? 'codexStatsPending' : last.outcome === 'success' ? 'codexStatsSuccess' : 'codexStatsFailure')])
-    if (last.miss) rows.push(['codexStatsMiss', t(last.miss === 'cold' ? 'codexStatsCold' : last.miss === 'changed' ? 'codexStatsChanged' : 'codexStatsDisabled')])
+    if (last.miss) rows.push(['codexStatsMiss', t(Object.hasOwn(missLabels, last.miss) ? missLabels[last.miss] : 'codexStatsOther')])
     if (last.kind === 'sse') {
       if (last.sseReason) rows.push(['codexStatsWhySse', t(Object.hasOwn(sseLabels, last.sseReason) ? sseLabels[last.sseReason] : 'codexStatsOther')])
       if (!last.zstd && last.plainReason) rows.push(['codexStatsWhyPlain', t(Object.hasOwn(plainLabels, last.plainReason) ? plainLabels[last.plainReason] : 'codexStatsOther')])
     }
     if (last.handshakeMs !== undefined) rows.push(['codexTimingHandshake', milliseconds(last.handshakeMs)])
+    if (last.firstEventMs !== undefined) rows.push(['codexTimingEvent', milliseconds(last.firstEventMs)])
     if (last.firstOutputMs !== undefined) rows.push(['codexTimingOutput', milliseconds(last.firstOutputMs)])
     if (last.firstTextMs !== undefined) rows.push(['codexTimingText', milliseconds(last.firstTextMs)])
     if (last.durationMs !== undefined) rows.push(['codexTimingDuration', milliseconds(last.durationMs)])

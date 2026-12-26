@@ -33,6 +33,7 @@ import {
   hostSupportsImageOffload,
   IMAGE_OFFLOAD_REQUIRED,
   reactiveImageOffloadCount,
+  remapToolImageLabels,
   resolveImages,
 } from '../translate/resolved.js'
 import type { HostPathMapper, ImageRequestLimit, TranslatableBlock, TranslatableMessage } from '../translate/resolved.js'
@@ -596,11 +597,8 @@ export function sanitizeCopilotChatMessages(
       } else {
         continue
       }
-      if (role === 'user' && nextContent === content) {
-        cleaned.push(message)
-      } else {
-        cleaned.push({ ...message, role: 'user', content: nextContent })
-      }
+      const user = role === 'user' && nextContent === content ? message : { ...message, role: 'user', content: nextContent }
+      cleaned.push(remapToolImageLabels(user, normalizeId))
       continue
     }
     if (role === 'tool') {
@@ -726,7 +724,7 @@ export function sanitizeCopilotResponsesInput(
       const nextId = normalizeId(item.call_id)
       return nextId === item.call_id ? item : { ...item, call_id: nextId }
     }
-    return item
+    return remapToolImageLabels(item, normalizeId)
   })
   return reconcileResponsesToolCalls(normalized)
 }

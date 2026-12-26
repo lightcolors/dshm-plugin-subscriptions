@@ -11,7 +11,7 @@
  * over time converges on every window hitting zero right at its reset.
  */
 
-import { isMissingOrInvalidCredential, OAuthEndpointError, withAbortSignal } from './common.js'
+import { isMissingOrInvalidCredential, OAuthEndpointError, UsageNetworkError, withAbortSignal } from './common.js'
 import type { ProviderUsage, UsageWindow } from './common.js'
 import type { ProviderId } from '../auth/store.js'
 import type { ConcretePoolMember } from './pool-family.js'
@@ -345,12 +345,13 @@ export class PoolUsageTracker {
           } else {
             const timeoutStreak = error instanceof Error && error.name === 'TimeoutError' && !(error instanceof OAuthEndpointError)
               ? (prior?.snapshot === undefined ? prior?.timeoutStreak ?? 0 : 0) + 1 : 0
+            // Allow a new read after one minute on the first transport outage,
+            // including a cold cache. Never bypass HTTP Retry-After or poll in a loop.
+            const firstNetworkFailure = error instanceof UsageNetworkError && !(prior?.error instanceof UsageNetworkError)
             this.entries.set(key, {
               error,
               at: Date.now(),
-              // Only the first timeout gets one earlier chance. Never shorten
-              // a provider's Retry-After or repeatedly poll an outage.
-              cooldownMs: timeoutStreak === 1 ? Math.min(this.ttlMs, 60_000) : cooldownFor(error, this.ttlMs),
+              cooldownMs: timeoutStreak === 1 || firstNetworkFailure ? Math.min(this.ttlMs, 60_000) : cooldownFor(error, this.ttlMs),
               ...(timeoutStreak ? { timeoutStreak } : {}),
               ...lastSnapshot === undefined ? {} : { lastSnapshot },
               ...lastSnapshotAt === undefined ? {} : { lastSnapshotAt },

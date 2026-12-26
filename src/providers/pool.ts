@@ -59,6 +59,8 @@ export interface PoolAdapterOptions {
   /** User-configured extra picker entries (heterogeneous fallbacks), by pool id. */
   tiers: Record<string, PoolMemberRef[]>
   onWarn: (message: string) => void
+  /** Called only on a new eligible account within the same provider. No account IDs. */
+  onAccountSwitch?: (provider: ProviderId) => void
   /** Usage tracking: told about every member attempt that reported usage, failed ones included. */
   onRequestEnd?: RequestEndObserver
 }
@@ -300,6 +302,9 @@ export class PoolAdapter extends LlmAdapter {
       if (!adapter || rejectedAccounts.has(account)
         || !this.options.health.isMemberAvailable(member.provider, member.account, member.model)) continue
       tried += 1
+      if (lastFailure?.member.provider === member.provider && lastFailure.member.account !== member.account) {
+        try { this.options.onAccountSwitch?.(member.provider) } catch { /* diagnostics must not affect routing */ }
+      }
       const iterator = streamAccountWithReplay(
         adapter, { ...options, provider: member.provider }, member.account, member.model, this.options.onRequestEnd,
       )[Symbol.asyncIterator]()

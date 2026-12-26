@@ -531,6 +531,9 @@ export interface RefreshState {
 /** Fetch signature adapters accept for discovery calls (injectable for tests). */
 export type FetchFn = typeof fetch
 
+/** A read-only quota request exhausted its one transport retry, not an HTTP error. */
+export class UsageNetworkError extends Error {}
+
 /** Bound on one account catalog fetch — a hang must not block the picker. */
 export const DISCOVERY_TIMEOUT_MS = 10_000
 
@@ -677,7 +680,7 @@ export interface DiscoveredModel {
   thinkingType?: 'enabled' | 'adaptive'
   /** Codex-specific: the catalog advertises a fast (priority) service tier. */
   fastTier?: boolean
-  /** Codex-specific: ultrafast is independent of the priority tier. */
+  /** Codex: true = advertised, false = checked and not advertised, absent = legacy/unknown. */
   ultrafastTier?: boolean
   /** Copilot-specific: which upstream protocol the model's endpoints speak. */
   copilotWire?: 'chat-completions' | 'responses'
@@ -837,6 +840,11 @@ export class ModelCatalogCache {
    */
   lastKnown(): readonly DiscoveredModel[] | undefined {
     return this.entry?.models
+  }
+
+  /** Never assign a newer timestamp to an older or invalidated result. */
+  fetchedAt(models: readonly DiscoveredModel[]): number | undefined {
+    return this.entry?.models === models ? this.entry.at : undefined
   }
 
   /** Restore the saved catalog without contacting the provider. */

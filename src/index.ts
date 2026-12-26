@@ -121,6 +121,7 @@ export type { AccountPreferences, ProviderPreferences } from './provider-setting
 import { ImageAccountPool } from './providers/image-pool.js'
 import { registerWithAlias } from './tools/registration.js'
 import { createDiagnosticsTool } from './tools/diagnostics.js'
+import { CodexSpeedTable } from './providers/codex-speed.js'
 import { buildAccountPools, poolKey } from './providers/pool-family.js'
 import type { PoolDefinition, PoolMemberRef } from './providers/pool-family.js'
 import { PoolHealthRegistry } from './providers/pool-health.js'
@@ -1294,7 +1295,11 @@ export function apply(ctx: Context, config: Config): void {
     poolHealth?.setEnabled(enabled)
     imagePool.setCooldown(enabled)
   }
+  let speedTable: CodexSpeedTable | undefined
+  let speedGeneration = 0
+  const forgetSpeedTable = () => { speedGeneration++; speedTable = undefined }
   const catalogChanged = (): void => {
+    forgetSpeedTable()
     poolAdapter?.invalidate()
     for (const [route, handle] of handles) handle.replace([route])
   }
@@ -1307,6 +1312,7 @@ export function apply(ctx: Context, config: Config): void {
     if (provider === 'copilot') copilotAdapter?.clearReplayState()
     if (provider === 'codex') {
       // Login, logout or changing the default may put someone else behind the same route.
+      forgetSpeedTable()
       ultrafastRoutes.clear()
       codexAdapter?.clearConnections(account, cause === 'expired' ? cause : undefined)
     }
@@ -1889,6 +1895,7 @@ export function apply(ctx: Context, config: Config): void {
       resolveAccount: (provider, account) => accountTokens.get(provider)?.resolveAccount(account) ?? Promise.resolve(account),
       families,
       tiers: poolConfig?.tiers ?? {},
+      onAccountSwitch: provider => { if (provider === 'codex') codexMetrics.event('accountSwitch') },
       onWarn,
       onRequestEnd,
     })
@@ -1905,32 +1912,24 @@ export function apply(ctx: Context, config: Config): void {
   // Use one catalog read per account for both tiers. A mixed pool may fail over
   // to any eligible member, so only offer Ultrafast on a unanimous route.
   const codexSpeeds = async () => {
-    const fast = new Set<string>()
-    const ultra = new Set<string>()
-    const unsupported = new Set<string>()
-    const fastAliases: string[] = []
-    const ultraAliases: string[] = []
+    const table = new CodexSpeedTable()
+    const generation = ++speedGeneration
     const policies = preferences.get('codex').accounts
     for (const { key } of await codexTokens?.list() ?? []) {
       const policy = policies && Object.hasOwn(policies, key) ? policies[key] : undefined
-      for (const entry of await codexAdapter?.speedCatalog(key) ?? []) {
+      const snapshot = await codexAdapter?.speedSnapshot(key)
+      if (!snapshot) continue
+      for (const entry of snapshot.models) {
         if (entry.id.startsWith(ACCOUNT_MODEL_PREFIX)) continue
-        if (accountAllowsPool(policy, entry.id)) {
-          if (entry.fastTier) fast.add(entry.id)
-          if (entry.ultrafastTier) ultra.add(entry.id)
-          else unsupported.add(entry.id)
-        }
-        if (policy?.independentEntry) {
-          if (entry.fastTier) fastAliases.push(accountModelId(key, entry.id))
-          if (entry.ultrafastTier) ultraAliases.push(accountModelId(key, entry.id))
-        }
+        if (accountAllowsPool(policy, entry.id)) table.add(entry.id, entry, snapshot.at)
+        if (policy?.independentEntry) table.add(accountModelId(key, entry.id), entry, snapshot.at, true)
       }
     }
-    for (const id of unsupported) ultra.delete(id)
-    if (ultra.size) {
-      for (const alias of await poolAdapter?.modelsForProvider('codex') ?? []) ultra.delete(alias.id)
+    if (table.hasSharedUltra) {
+      for (const alias of await poolAdapter?.modelsForProvider('codex') ?? []) table.excludePoolAlias(alias.id)
     }
-    return { fastModels: [...fast, ...fastAliases], ultrafastModels: [...ultra, ...ultraAliases] }
+    if (generation === speedGeneration) speedTable = table
+    return table.menu()
   }
   const speed: SpeedController = {
     async speed(sessionId, model) {
@@ -1991,6 +1990,7 @@ export function apply(ctx: Context, config: Config): void {
         claudeVersion.invalidate()
         // This is not an auth transition: retain health, usage and Copilot
         // reasoning replay, but bypass every account's discovery cache.
+        forgetSpeedTable()
         for (const adapter of adapters.values()) adapter.clearAccountCatalog()
         poolAdapter?.invalidate()
         for (const [route, handle] of handles) handle.replace([route])
@@ -2101,6 +2101,7 @@ export function apply(ctx: Context, config: Config): void {
     copilotAdapter?.clearReplayState()
     speedBySession.clear()
     speedBySessionModel.clear()
+    forgetSpeedTable()
     ultrafastRoutes.clear()
   }, 'dsh-plugin-subscriptions: login attempts and session caches')
   registerAuthRpc(ctx, authController, speed, {
@@ -2123,7 +2124,7 @@ export function apply(ctx: Context, config: Config): void {
       const adapter = adapters.get(provider)
       if (!adapter) throw new BadRequest(`provider ${provider} is not configured`)
       if (force) {
-        if (provider === 'codex') codexVersion.invalidate()
+        if (provider === 'codex') { forgetSpeedTable(); codexVersion.invalidate() }
         if (provider === 'claude') claudeVersion.invalidate()
         adapter.clearAccountCatalog()
         poolAdapter?.invalidate()
@@ -2216,6 +2217,7 @@ export function apply(ctx: Context, config: Config): void {
       }
       const oldAccounts = preferences.get(provider).accounts
       await preferences.set(provider, validated)
+      forgetSpeedTable()
       if (provider === 'codex' && JSON.stringify(oldAccounts) !== JSON.stringify(validated.accounts)) ultrafastRoutes.clear()
       poolAdapter?.invalidate()
       for (const [route, handle] of handles) handle.replace([route])
@@ -2296,6 +2298,7 @@ export function apply(ctx: Context, config: Config): void {
         return tokens && authController.accountDiagnostics(provider, tokens.managedKeys())
       },
       codex: () => codexAdapter && codexMetrics.snapshot(codexAdapter.diagnostics()),
+      speed: model => speedTable?.describe(model),
       recovery: () => codexMetrics.recoveryCounts(),
     }))
     const registeredNames = new Map<string, string>()

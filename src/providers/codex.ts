@@ -7,8 +7,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import * as zlib from 'node:zlib'
 import { matchesWindow } from '../usage/window-length.js'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { CODEX_CONTEXT_WINDOW, CODEX_DEFAULT_MAX_TOKENS } from '../codex-budget-defaults.js'
-import { attributionHeaders, EMPTY_RESPONSE_CODE, errorChain, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { attributionHeaders, errorChain, LlmAdapter, LlmError, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmModelInfo,
@@ -26,7 +27,7 @@ import type { ProviderId } from '../auth/store.js'
 import type { PoolAdapter } from './pool.js'
 import { publicModelId } from './replay.js'
 import type { AttachmentStore } from '@deepseek-ai/dsh-attachment'
-import { resolveImages } from '../translate/resolved.js'
+import { remapToolImageLabels, resolveImages } from '../translate/resolved.js'
 import { projectToolHistory, reconcileResponsesToolCalls, toolMessageCallId, UNKNOWN_TOOL_OUTCOME } from '../translate/history.js'
 import { streamResponses, toResponsesInput, toResponsesTools } from '../translate/responses.js'
 import type { ResponsesRequestInput } from '../translate/responses.js'
@@ -46,6 +47,7 @@ import {
   isMissingOrInvalidCredential,
   oauthEndpointError,
   OAuthEndpointError,
+  UsageNetworkError,
   withAbortSignal,
 } from './common.js'
 import { AccountTokenManager, DISCOVERY_TIMEOUT_MS, unionAccountCatalogs } from './accounts.js'
@@ -458,6 +460,42 @@ function codexUsageWindow(value: unknown, fallbackKind: UsageWindow['kind']): Us
   }
 }
 
+// Only expose known transport codes, never an address or raw proxy error.
+const transientUsageCodes = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+])
+
+function usageNetworkFailure(error: unknown): UsageNetworkError | undefined {
+  if (!(error instanceof TypeError)) return undefined
+  if (error.cause === undefined && error.message === 'fetch failed') return new UsageNetworkError('fetch failed')
+  const code = (error.cause as { code?: unknown } | null)?.code
+  if (typeof code === 'string' && transientUsageCodes.has(code)) return new UsageNetworkError(`fetch failed (${code})`)
+  return undefined
+}
+
+/** One retry inside the same shared poll and deadline, including a broken response stream. */
+async function readCodexUsage(fetchFn: FetchFn, init: RequestInit): Promise<unknown> {
+  const { signal } = init
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted()
+    try {
+      const response = await fetchFn(CODEX_USAGE_URL, init)
+      if (!response.ok) throw await oauthEndpointError(response, 'codex usage')
+      return await response.json()
+    } catch (error) {
+      signal?.throwIfAborted()
+      const failure = usageNetworkFailure(error)
+      if (!failure) throw error
+      if (attempt !== 0) throw failure
+      await sleep(350, undefined, { signal: signal ?? undefined }).catch(reason => {
+        signal?.throwIfAborted() // Preserve a timeout vs. explicit cancellation.
+        throw reason
+      })
+    }
+  }
+}
+
 /**
  * Fetch the codex subscription usage from the ChatGPT backend wham/usage
  * endpoint (the source of the codex CLI `/status` rate-limit lines). The
@@ -476,7 +514,7 @@ export async function fetchCodexUsage(
   fetchFn: FetchFn = proxiedFetch,
   signal?: AbortSignal,
 ): Promise<ProviderUsage> {
-  const response = await fetchFn(CODEX_USAGE_URL, {
+  const payload = await readCodexUsage(fetchFn, {
     headers: {
       'authorization': `Bearer ${session.accessToken}`,
       'chatgpt-account-id': session.accountId,
@@ -485,9 +523,7 @@ export async function fetchCodexUsage(
       ...attributionHeaders(),
     },
     ...signal === undefined ? {} : { signal },
-  })
-  if (!response.ok) throw await oauthEndpointError(response, 'codex usage')
-  const payload = await response.json() as {
+  }) as {
     plan_type?: string
     rate_limit?: { primary_window?: unknown; secondary_window?: unknown }
     credits?: unknown
@@ -619,7 +655,8 @@ export async function fetchCodexModels(
         ? { reasoning: { efforts, ...defaultEffort === undefined ? {} : { defaultEffort } } }
         : {},
       ...supportsFastTier(entry) ? { fastTier: true } : {},
-      ...entry.service_tiers?.some(tier => tier?.id === CODEX_ULTRAFAST_SERVICE_TIER) ? { ultrafastTier: true } : {},
+      // Keep a negative observation distinct from pre-Ultrafast disk snapshots.
+      ultrafastTier: entry.service_tiers?.some(tier => tier?.id === CODEX_ULTRAFAST_SERVICE_TIER) ?? false,
     }
     discovered.push(model)
   }
@@ -726,10 +763,11 @@ function normalizeCodexCallIds(input: ResponsesRequestInput['input']): Responses
     used.add(normalized)
   }
 
+  const wireId = (id: string) => mapping.get(id) ?? id
   return input.map((item) => {
     const id = callId(item)
-    if (id === undefined) return item
-    const normalized = mapping.get(id) ?? id
+    if (id === undefined) return remapToolImageLabels(item, wireId)
+    const normalized = wireId(id)
     return normalized === id ? item : { ...item, call_id: normalized }
   })
 }
@@ -814,6 +852,14 @@ async function compressCodexRequest(json: string, bytes: number): Promise<Uint8A
     // No network I/O has occurred. Send the original JSON instead.
     return 'compressionError'
   }
+}
+
+/** Fetch wraps connection failures in TypeError. Never infer delivery from error text. */
+function failedToConnect(error: unknown): boolean {
+  const cause = error instanceof TypeError && error.cause !== undefined ? error.cause : error
+  if (!cause || typeof cause !== 'object' || !('code' in cause)) return false
+  return cause.code === 'ENOTFOUND' || cause.code === 'EAI_AGAIN' || cause.code === 'ECONNREFUSED'
+    || cause.code === 'UND_ERR_CONNECT_TIMEOUT' || ('syscall' in cause && cause.syscall === 'connect')
 }
 
 /** Deliberately retain only the failing stage, not the private request or response. */
@@ -1042,12 +1088,19 @@ export class CodexAdapter extends LlmAdapter {
 
   /** Read only the named account's catalog. No static or other-account fallback. */
   async speedCatalog(account: string): Promise<readonly DiscoveredModel[]> {
-    if (!this.options.discovery) return []
+    return (await this.speedSnapshot(account))?.models ?? []
+  }
+
+  async speedSnapshot(account: string) {
+    if (!this.options.discovery) return undefined
     try {
       const catalog = await this.catalogFor(account)
-      return await catalog.resolve(() => this.fetchCatalog(account)) ?? []
+      const models = await catalog.resolve(() => this.fetchCatalog(account))
+      if (!models) return undefined
+      const at = catalog.fetchedAt(models)
+      return at === undefined ? undefined : { models, at }
     } catch {
-      return []
+      return undefined
     }
   }
 
@@ -1135,7 +1188,10 @@ export class CodexAdapter extends LlmAdapter {
     const watchdog = idleWatchdog(turn.signal, this.options.streamIdleTimeoutMs)
     let attempt: CodexAttempt | undefined
     let compaction: CompactFlow | undefined
+    let finished = false
+    const markFinished = () => { finished = true }
     const abortTurn = () => {
+      if (!finished && options.signal?.aborted && !watchdog.timedOut()) this.options.metrics?.event('cancelled')
       // A paused SSE reader may never enter finally. The socket path owns its own attempt.
       attempt?.end(false)
       compaction?.end(false)
@@ -1144,6 +1200,8 @@ export class CodexAdapter extends LlmAdapter {
     watchdog.signal.addEventListener('abort', abortTurn, { once: true })
     let privateInput = false
     let onSocket = false
+    let sseStage: 'headers' | 'body' | undefined
+    let partial = false
     let phase = 'compact'
     try {
       const { signal } = watchdog
@@ -1191,7 +1249,7 @@ export class CodexAdapter extends LlmAdapter {
       else if (!options.sessionId) sseReason = 'noSession'
       else {
         onSocket = true
-        const served = yield* this.sockets.stream(CODEX_API_URL, account, headersFor(session), body, watchdog, turn.checkInitialTimeout)
+        const served = yield* this.sockets.stream(CODEX_API_URL, account, headersFor(session), body, watchdog, turn.checkInitialTimeout, markFinished)
         if (served === true) return
         sseReason = served
         onSocket = false
@@ -1220,7 +1278,12 @@ export class CodexAdapter extends LlmAdapter {
             },
           }).catch((error: unknown) => {
             // Only the optional preflight can fail open, never a token refresh.
-            if (kind !== 'compact') throw error
+            if (kind !== 'compact') {
+              // A failed fetch alone does not say whether the POST reached the
+              // server. Only a definite connection setup failure permits retry.
+              if (!failedToConnect(error)) sseStage = 'headers'
+              throw error
+            }
             return compactFailure(error, 'send', signal)
           })
         }
@@ -1245,6 +1308,7 @@ export class CodexAdapter extends LlmAdapter {
           refreshed = true
           response = await send('refresh')
         }
+        if (kind === 'sse' && response.ok) sseStage = 'body'
         signal.throwIfAborted()
         watchdog.pulse()
         return response
@@ -1299,12 +1363,18 @@ export class CodexAdapter extends LlmAdapter {
       }
       if (!response.ok) throw await failure(response)
       if (response.body === null) {
-        throw new LlmError('codex API returned no response body', EMPTY_RESPONSE_CODE)
+        throw new LlmError('codex API returned no response body', 'STREAM_CLOSED')
       }
       let summaryHasText = false
-      for await (const chunk of streamResponses(response.body, watchdog.pulse)) {
+      // Count parsed SSE data events, not HTTP headers, comments or raw bytes.
+      const observeEvent = attempt?.firstEvent
+      for await (const chunk of streamResponses(response.body, watchdog.pulse, observeEvent ? event => {
+        observeEvent()
+        return event
+      } : undefined)) {
         signal.throwIfAborted()
         attempt?.observe(chunk)
+        if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta' || chunk.type === 'tool-call-delta') partial = true
         if (compaction && !summaryHasText && chunk.type === 'text-delta' && chunk.text.trim()) summaryHasText = true
         if (chunk.type === 'usage') {
           attempt?.usage(chunk.usage)
@@ -1313,6 +1383,7 @@ export class CodexAdapter extends LlmAdapter {
           continue
         }
         if (chunk.type === 'finish') {
+          markFinished()
           const success = chunk.reason.kind !== 'error' && chunk.reason.kind !== 'aborted'
           attempt?.end(success)
           compaction?.end(chunk.reason.kind === 'stop' && summaryHasText, summaryBytes)
@@ -1325,9 +1396,22 @@ export class CodexAdapter extends LlmAdapter {
       // distinct from user cancellation so the pool may try another account.
       const reason = turn.signal.reason
       if (!options.signal?.aborted && reason instanceof LlmError && reason.code === 'INVALID_CREDENTIAL') throw reason
+      // Preserve the socket's non-retryable classification even when the local
+      // idle watchdog was the cause. It already recorded the timeout or close.
+      if (onSocket && error instanceof LlmError && error.code === 'STREAM_CLOSED') throw error
       const failure = mapFetchFailure('codex API', error, watchdog, turn.signal)
-      // WS closes already have a richer structured record from the socket.
-      if (failure.code !== 'ABORTED' && !(onSocket && failure.code === 'STREAM_CLOSED')) {
+      if (sseStage && (failure.code === 'STREAM_CLOSED' || failure.code === 'MALFORMED_RESPONSE'
+        || watchdog.timedOut() || (failure.code === 'TRANSPORT' && failure.failure.status === undefined
+          && failure.failure.providerRetryAfterMs === undefined))) {
+        // Do not include the SSE payload, raw exception or private summary in the error.
+        const malformed = failure.code === 'MALFORMED_RESPONSE'
+        const detail = malformed ? 'malformed response' : watchdog.timedOut() ? 'idle timeout' : 'connection interrupted'
+        const stage = sseStage === 'headers' ? 'before response headers' : partial ? 'partial output' : 'no output'
+        this.options.metrics?.event('failure', { code: failure.code, partial })
+        throw new LlmError(`Codex SSE ${detail} (${privateInput ? `${phase}, ` : ''}${stage}). `
+          + 'Outcome unknown. Not replayed; check prior actions before retrying.', malformed ? 'MALFORMED_RESPONSE' : 'STREAM_CLOSED')
+      }
+      if (failure.code !== 'ABORTED') {
         const status = failure.failure.status
         this.options.metrics?.event('failure', { code: failure.code, ...status === undefined ? {} : { status } })
       }
