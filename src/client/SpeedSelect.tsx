@@ -151,11 +151,13 @@ export function fastDescriptionKey(tier: SpeedTier, provider: string | undefined
 }
 
 /** The icon is decorative; the trigger keeps its full localized accessible name. */
-export function SpeedLabel({ tierName }: { tierName: string }) {
+export function SpeedLabel({ tier, tierName }: { tier: SpeedTier; tierName: string }) {
   return <>
-    <svg aria-hidden="true" focusable="false" width="14" height="14" viewBox="0 0 20 20"
-      fill="var(--dsw-alias-brand-primary, currentColor)">
-      <path d="M11.4 1.7c.5-.6 1.5-.1 1.3.7L11 8h4.3c.8 0 1.1.8.6 1.4l-7.3 8.9c-.5.6-1.5.1-1.3-.7L9 12H4.7c-.8 0-1.1-.8-.6-1.4z" />
+    <svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 20 20"
+      style={{ color: 'var(--dsw-alias-state-business-primary, currentColor)' }}
+      stroke="currentColor" strokeWidth="1.6" strokeLinejoin="round"
+      fill={tier === 'fast' ? 'currentColor' : 'none'}>
+      <path d="M11.8 2 3.7 11.4h5.4L8.2 18l8.1-9.4h-5.4L11.8 2Z" />
     </svg>
     {tierName}
   </>
@@ -302,7 +304,7 @@ export function SpeedSelect({ loadSpeed, setSpeed, t }: SpeedSelectProps) {
           else show()
         }}
       >
-        <SpeedLabel tierName={currentTier} />
+        <SpeedLabel tier={state.tier} tierName={currentTier} />
       </button>
     </div>
   )
