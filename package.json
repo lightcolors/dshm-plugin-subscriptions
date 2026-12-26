@@ -1,8 +1,8 @@
 {
   "name": "dshm-plugin-subscriptions",
   "private": true,
-  "version": "0.11.1",
-  "description": "Use ChatGPT (Codex), Claude, Grok, GitHub Copilot, Google AI Ultra, Kimi Code, GLM Coding Plan and Qwen subscriptions in DSHM.",
+  "version": "1.0.0-rc.1",
+  "description": "DSHM Plugin Subscriptions: use ChatGPT (Codex), Claude, Grok, GitHub Copilot, Google AI Ultra, Kimi Code, GLM Coding Plan and Qwen subscriptions in DSHM.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -37,11 +37,18 @@
       "types": "./lib/client/index.d.ts",
       "default": "./lib/client.js"
     },
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
   "files": [
     "lib",
-    "cordis.patch.yml"
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "LICENSE",
+    "README.md",
+    "README.zh.md"
   ],
   "dsh": {
     "bundle": {
@@ -57,8 +64,7 @@
     }
   },
   "scripts": {
-    "build": "node -e \"require('node:fs').rmSync('lib', { recursive: true, force: true })\" && tsc && tsdown",
-    "prepare": "tsdown -c tsdown.prepare.config.ts"
+    "build": "node -e \"require('node:fs').rmSync('lib', { recursive: true, force: true })\" && tsc && tsdown"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1 || 4.0.5-alpha.1 || 4.0.5-alpha.2 || ^4.2.0-0",

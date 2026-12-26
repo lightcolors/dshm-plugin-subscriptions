@@ -1,0 +1,5 @@
+<svg width="36" height="36" viewBox="0 0 36 36" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs><linearGradient id="sub-routes" x1="7" y1="9" x2="29" y2="27" gradientUnits="userSpaceOnUse"><stop stop-color="#73BAEB"/><stop offset="1" stop-color="#586ED1"/></linearGradient></defs>
+  <path d="M9 13a4 4 0 0 1 4-4h11a4 4 0 0 1 4 4v7a4 4 0 0 1-4 4h-7l-6 4v-4.5a4 4 0 0 1-2-3.5Z" stroke="url(#sub-routes)" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M14 18v-2m4.5 4v-7m4.5 5v-3" stroke="#568AD8" stroke-width="2.4" stroke-linecap="round"/>
+</svg>

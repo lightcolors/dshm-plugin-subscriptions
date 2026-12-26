@@ -13,7 +13,7 @@ pnpm install --frozen-lockfile
 pnpm build
 ```
 
-`prepare` 通过 `tsdown.prepare.config.ts` 打包宿主端和客户端。`pnpm build` 先执行 TypeScript 编译，再生成浏览器入口 `lib/client.js`。构建不会安装或启用插件。
+`pnpm build` 先执行 TypeScript 编译，再生成浏览器入口 `lib/client.js`。发布包直接包含构建产物，不依赖安装时执行构建脚本。构建不会安装或启用插件。
 
 ## 宿主兼容性
 
@@ -23,7 +23,7 @@ pnpm build
 
 ## 加载和迁移
 
-1. 确认构建目录包含 `lib/index.js`、`lib/client.js`、`package.json`、`cordis.patch.yml` 和 `LICENSE`。清单与补丁中的包名均应为 `dshm-plugin-subscriptions`。
+1. 确认构建目录包含 `lib/index.js`、`lib/client.js`、`package.json`、`cordis.patch.yml`、`icon.svg`、`locale/*.json` 和 `LICENSE`。清单与补丁中的包名均应为 `dshm-plugin-subscriptions`。
 2. 上游和旧版使用 `dsh-plugin-subscriptions`。更名不会自动替换旧包。两个版本共用[订阅数据](./configuration-and-storage.zh.md)和配置行，**请先备份配置和旧包，再停用旧版，不要同时加载**。
 3. 使用宿主支持的本地加载方式。若支持目录，请选择包含 `package.json` 的构建目录，不要选 `lib/`。若仅支持注册表包名，请在此停止。按提示重启后，确认只启用了新版且能打开 **设置 → 订阅**。需要回退时先停用新版。
 

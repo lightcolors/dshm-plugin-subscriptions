@@ -13,7 +13,7 @@ pnpm install --frozen-lockfile
 pnpm build
 ```
 
-The `prepare` hook bundles both entries using `tsdown.prepare.config.ts`. `pnpm build` compiles TypeScript and then creates the browser entry at `lib/client.js`. Building does not install or activate the plugin.
+`pnpm build` compiles TypeScript and then creates the browser entry at `lib/client.js`. Release packages ship these prebuilt outputs and do not rely on install-time build scripts. Building does not install or activate the plugin.
 
 ## Host compatibility
 
@@ -23,7 +23,7 @@ The `prepare` hook bundles both entries using `tsdown.prepare.config.ts`. `pnpm 
 
 ## Loading and migration
 
-1. Check that the package contains `lib/index.js`, `lib/client.js`, `package.json`, `cordis.patch.yml`, and `LICENSE`. The manifest and patch must both name `dshm-plugin-subscriptions`.
+1. Check that the package contains `lib/index.js`, `lib/client.js`, `package.json`, `cordis.patch.yml`, `icon.svg`, `locale/*.json`, and `LICENSE`. The manifest and patch must both name `dshm-plugin-subscriptions`.
 2. The upstream plugin and earlier builds used `dsh-plugin-subscriptions`. The new package does not automatically replace the old one. Both share the same configuration row and [subscription data](./configuration-and-storage.md). **Back up the old build and configuration, then disable it before loading the new one.**
 3. Use a host that supports local bundles. If it accepts a directory, select the built package root containing `package.json`, not `lib/`. If only registry names are supported, stop here. Follow any restart prompt, then confirm that only the new version is enabled and that **Settings → Subscriptions** opens. To roll back, disable the new version first.
 
